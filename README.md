@@ -57,9 +57,18 @@ Close and reopen **Antigravity**, **Claude Code**, and **Codex** (on Windows, al
 
 | App | Live Delegation Tools | Zero-Quota Local Tools |
 | :--- | :--- | :--- |
-| **Antigravity** | `ask_claude`, `ask_codex`, `ask_panel` *(both in parallel)* | `list_recent_sessions`, `read_session`, `save_handoff`, `load_handoff`, `check_usage` |
-| **Claude Code** | `ask_antigravity` *(plus your `codex@openai-codex` plugin)* | `list_recent_sessions`, `read_session`, `save_handoff`, `load_handoff`, `check_usage` |
-| **Codex** | `ask_antigravity`, `ask_claude`, `ask_panel` *(both in parallel)* | `list_recent_sessions`, `read_session`, `save_handoff`, `load_handoff`, `check_usage` |
+| **Antigravity** | `ask_claude`, `ask_codex`, `ask_panel` *(both in parallel)* | `list_recent_sessions`, `read_session`, `save_handoff`, `load_handoff`, `check_usage`, `list_threads` |
+| **Claude Code** | `ask_antigravity` *(plus your `codex@openai-codex` plugin)* | `list_recent_sessions`, `read_session`, `save_handoff`, `load_handoff`, `check_usage`, `list_threads` |
+| **Codex** | `ask_antigravity`, `ask_claude`, `ask_panel` *(both in parallel)* | `list_recent_sessions`, `read_session`, `save_handoff`, `load_handoff`, `check_usage`, `list_threads` |
+
+### Persistent Conversations (One Thread Per Project!)
+By default, `ask_antigravity`, `ask_claude`, `ask_codex`, and `ask_panel` **stay in ONE persistent conversation per workspace (`cwd`) and `thread` name** instead of spawning a new chat every message:
+* **`thread`** *(default: `"default"`)* — Give your workflow a name like `"my-game"` so every follow-up resumes the exact same Claude, Codex, and Antigravity conversations (and hits prompt cache!).
+* **`session_id`** — Attach directly to an already-started conversation ID (from `list_recent_sessions` or a prior reply).
+* **`project`** — Attach new Antigravity conversations to a specific Antigravity project name/ID (`--project`).
+* **`reset_thread: true`** — Start a fresh conversation on that thread name.
+* **`ephemeral: true`** — Run a one-off stateless call without saving or resuming a thread.
+* **`list_threads`** — Inspect all active persistent thread mappings in `~/.llm-mesh/threads/`.
 
 ### Built-In Safety Guardrails
 * **Recursion Guard:** Cross-agent calls increment `LLM_MESH_DEPTH` and block nested delegation (`maxDepth = 1`) and nested handoff writes so agents cannot loop infinitely.
@@ -100,6 +109,7 @@ node sync-claude-plugins.mjs
 ## Files in This Repo
 
 * `server.mjs` — Zero-dependency MCP stdio server wrapping `agy`, `claude`, and `codex` + local zero-quota tools.
+* `threads.mjs` — Persistent per-project/per-thread session ID mapping & cross-process lockfile manager.
 * `sessions.mjs` — Local `.jsonl` session reader (Antigravity, Claude Code, Codex), handoff store, and cached usage reader.
 * `setup.mjs` — Portable 1-command installer for Windows, macOS, and Linux.
 * `sync-claude-plugins.mjs` — Repeatable bulk sync from Claude Code's `synced/` plugins into Antigravity and Codex.

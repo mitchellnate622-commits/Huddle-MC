@@ -22,6 +22,15 @@ import {
   readSession,
   saveHandoff,
 } from './sessions.mjs';
+import {
+  clearThreadSession,
+  listThreads,
+  loadThreadSession,
+  saveThreadSession,
+  slugifyThreadName,
+  stripSessionPrefix,
+  withThreadLock,
+} from './threads.mjs';
 
 const MAX_CAPTURE_BYTES = 512 * 1024; // 512 KB cap per stream
 
@@ -349,18 +358,122 @@ function clampTimeoutMs(timeoutSeconds) {
   return sec * 1000;
 }
 
-function parseStrictAllowEdits(val) {
-  if (val === undefined) return false;
+function parseStrictBool(val, name, defaultVal = false) {
+  if (val === undefined) return defaultVal;
   if (typeof val !== 'boolean') {
-    throw new Error('Invalid parameter allow_edits: must be a boolean (true or false).');
+    throw new Error(`Invalid parameter ${name}: must be a boolean (true or false).`);
   }
   return val;
 }
 
-function wrapPromptWithContext(prompt, callerName, allowEdits) {
+function isMissingSessionError(text) {
+  const t = String(text || '').toLowerCase();
+  return (
+    t.includes('session not found') ||
+    t.includes('no conversation found') ||
+    t.includes('conversation not found') ||
+    t.includes('thread not found') ||
+    t.includes('could not find session') ||
+    t.includes('invalid session') ||
+    t.includes('does not exist')
+  );
+}
+
+function resolveThreadState(agent, workdir, args) {
+  const ephemeral = parseStrictBool(args.ephemeral, 'ephemeral', false);
+  const resetThread = parseStrictBool(args.reset_thread, 'reset_thread', false);
+  const threadName = slugifyThreadName(args.thread);
+  const explicitSessionId = args.session_id ? stripSessionPrefix(args.session_id, agent) : '';
+
+  if (ephemeral) {
+    return {
+      ephemeral: true,
+      threadName,
+      resumeId: explicitSessionId || null,
+      savedRecord: null,
+    };
+  }
+
+  if (resetThread) {
+    clearThreadSession(workdir, threadName, agent);
+  }
+
+  const savedRecord = resetThread ? null : loadThreadSession(workdir, threadName, agent);
+  return {
+    ephemeral: false,
+    threadName,
+    resumeId: explicitSessionId || savedRecord?.session_id || null,
+    savedRecord,
+  };
+}
+
+function appendThreadFooter(text, agent, threadName, sessionId, extraNote = '') {
+  const parts = [];
+  if (extraNote) parts.push(extraNote);
+  parts.push(text);
+  if (sessionId) {
+    parts.push(`\n[llm-mesh thread: "${threadName}" | session: ${agent}:${sessionId}]`);
+  }
+  return parts.join('\n').trim();
+}
+
+function parseJsonObjectFromStdout(stdout) {
+  const trimmed = (stdout || '').trim();
+  if (!trimmed) return null;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    const lines = trimmed.split(/\r?\n/).reverse();
+    for (const line of lines) {
+      const l = line.trim();
+      if (!l.startsWith('{')) continue;
+      try {
+        return JSON.parse(l);
+      } catch {
+        // continue
+      }
+    }
+    return null;
+  }
+}
+
+function parseCodexJsonl(stdout) {
+  let threadId = null;
+  let lastAgentMessage = '';
+  const lines = (stdout || '').split(/\r?\n/);
+  for (const line of lines) {
+    const l = line.trim();
+    if (!l.startsWith('{')) continue;
+    let obj;
+    try {
+      obj = JSON.parse(l);
+    } catch {
+      continue;
+    }
+    if (obj.type === 'thread.started' && typeof obj.thread_id === 'string') {
+      threadId = obj.thread_id;
+    } else if (
+      obj.type === 'item.completed' &&
+      obj.item &&
+      obj.item.type === 'agent_message' &&
+      typeof obj.item.text === 'string'
+    ) {
+      lastAgentMessage = obj.item.text;
+    }
+  }
+  return { threadId, lastAgentMessage };
+}
+
+function wrapPromptWithContext(prompt, callerName, allowEdits, isResumed = false) {
   const modeNote = allowEdits
     ? 'You have permission to edit files in the working directory for this handoff.'
     : 'You are in READ-ONLY consultation mode. Do not attempt to modify files; provide a direct, thorough analysis or review.';
+  if (isResumed) {
+    return [
+      `[Follow-up in cross-agent thread from ${callerName} | ${allowEdits ? 'EDIT mode' : 'READ-ONLY mode'}]`,
+      prompt,
+    ].join('\n\n');
+  }
   return [
     `[Cross-agent consultation from ${callerName}]`,
     modeNote,
@@ -370,25 +483,27 @@ function wrapPromptWithContext(prompt, callerName, allowEdits) {
   ].join('\n');
 }
 
-async function runAntigravity({ prompt, cwd, allow_edits, model, effort, timeout_seconds }, requestId) {
-  const allowEdits = parseStrictAllowEdits(allow_edits);
-  const workdir = resolveWorkingDir(cwd);
-  const timeoutMs = clampTimeoutMs(timeout_seconds);
+async function execAntigravityOnce({ prompt, workdir, allowEdits, model, effort, project, resumeId, timeoutMs, requestId }) {
   const { command, prefixArgs } = resolveAgy();
-  const fullPrompt = wrapPromptWithContext(prompt, CONFIG.client, allowEdits);
+  const fullPrompt = wrapPromptWithContext(prompt, CONFIG.client, allowEdits, Boolean(resumeId));
 
+  // Avoid --disable-slash-commands so --mode plan actually takes effect.
+  // Always use --print=<prompt> so prompts starting with "--" are never parsed as flags.
   const args = [
     ...prefixArgs,
-    '--print',
     '--output-format',
-    'text',
+    'json',
     '--mode',
     allowEdits ? 'accept-edits' : 'plan',
-    '--disable-slash-commands',
     '--print-timeout',
     `${Math.round(timeoutMs / 1000)}s`,
   ];
 
+  if (resumeId) {
+    args.push('--conversation', resumeId);
+  } else if (project && typeof project === 'string' && project.trim()) {
+    args.push('--project', project.trim());
+  }
   if (model && typeof model === 'string') {
     args.push('--model', model);
   }
@@ -397,9 +512,9 @@ async function runAntigravity({ prompt, cwd, allow_edits, model, effort, timeout
 
   let stdinText = '';
   if (fullPrompt.length <= 12000) {
-    args.push(fullPrompt);
+    args.push(`--print=${fullPrompt}`);
   } else {
-    args.push('Follow the full instructions provided on stdin.');
+    args.push('--print=Follow the full instructions provided on stdin.');
     stdinText = fullPrompt;
   }
 
@@ -413,25 +528,91 @@ async function runAntigravity({ prompt, cwd, allow_edits, model, effort, timeout
     requestId,
   });
 
-  return formatAgentResult('Antigravity (agy)', result);
+  const parsed = parseJsonObjectFromStdout(result.stdout);
+  const convId = parsed?.conversation_id || resumeId || null;
+  if (parsed && typeof parsed.response === 'string') {
+    result.stdout = parsed.response;
+  }
+  return { result, sessionId: convId };
 }
 
-async function runClaude({ prompt, cwd, allow_edits, model, effort, timeout_seconds }, requestId) {
-  const allowEdits = parseStrictAllowEdits(allow_edits);
-  const workdir = resolveWorkingDir(cwd);
-  const timeoutMs = clampTimeoutMs(timeout_seconds);
+async function runAntigravity(args, requestId) {
+  const allowEdits = parseStrictBool(args.allow_edits, 'allow_edits', false);
+  const workdir = resolveWorkingDir(args.cwd);
+  const timeoutMs = clampTimeoutMs(args.timeout_seconds);
+  const project = typeof args.project === 'string' && args.project.trim() ? args.project.trim() : null;
+
+  const execute = async () => {
+    const state = resolveThreadState('antigravity', workdir, args);
+    const effectiveProject = project || state.savedRecord?.project || null;
+
+    let { result, sessionId } = await execAntigravityOnce({
+      prompt: args.prompt,
+      workdir,
+      allowEdits,
+      model: args.model,
+      effort: args.effort,
+      project: effectiveProject,
+      resumeId: state.resumeId,
+      timeoutMs,
+      requestId,
+    });
+
+    let note = '';
+    if (
+      state.resumeId &&
+      !allowEdits &&
+      !result.timedOut &&
+      result.code !== 0 &&
+      isMissingSessionError(`${result.stdout}\n${result.stderr}`)
+    ) {
+      if (!state.ephemeral) clearThreadSession(workdir, state.threadName, 'antigravity');
+      ({ result, sessionId } = await execAntigravityOnce({
+        prompt: args.prompt,
+        workdir,
+        allowEdits,
+        model: args.model,
+        effort: args.effort,
+        project: effectiveProject,
+        resumeId: null,
+        timeoutMs,
+        requestId,
+      }));
+      note = '(Previous Antigravity conversation was missing; started a fresh persistent conversation.)';
+    }
+
+    const formatted = formatAgentResult('Antigravity (agy)', result);
+    if (!formatted.isError && sessionId && !state.ephemeral) {
+      saveThreadSession(workdir, state.threadName, 'antigravity', sessionId, { project: effectiveProject });
+    }
+    if (!formatted.isError) {
+      formatted.text = appendThreadFooter(formatted.text, 'antigravity', state.threadName, sessionId, note);
+    }
+    return formatted;
+  };
+
+  if (args.ephemeral === true) return execute();
+  return withThreadLock(workdir, slugifyThreadName(args.thread), 'antigravity', execute);
+}
+
+async function execClaudeOnce({ prompt, workdir, allowEdits, model, effort, resumeId, ephemeral, timeoutMs, requestId }) {
   const { command, prefixArgs } = resolveClaude();
-  const fullPrompt = wrapPromptWithContext(prompt, CONFIG.client, allowEdits);
+  const fullPrompt = wrapPromptWithContext(prompt, CONFIG.client, allowEdits, Boolean(resumeId));
 
   const args = [
     ...prefixArgs,
     '-p',
     '--output-format',
-    'text',
-    '--no-session-persistence',
+    ephemeral ? 'text' : 'json',
     '--permission-mode',
     allowEdits ? 'acceptEdits' : 'plan',
   ];
+
+  if (ephemeral) {
+    args.push('--no-session-persistence');
+  } else if (resumeId) {
+    args.push('--resume', resumeId);
+  }
 
   if (model && typeof model === 'string') {
     args.push('--model', model);
@@ -449,37 +630,129 @@ async function runClaude({ prompt, cwd, allow_edits, model, effort, timeout_seco
     requestId,
   });
 
-  return formatAgentResult('Claude Code (claude)', result);
+  let sessionId = resumeId || null;
+  if (!ephemeral) {
+    const parsed = parseJsonObjectFromStdout(result.stdout);
+    if (parsed) {
+      if (typeof parsed.session_id === 'string' && parsed.session_id) {
+        sessionId = parsed.session_id;
+      }
+      if (typeof parsed.result === 'string') {
+        result.stdout = parsed.result;
+      }
+      if (parsed.is_error === true && result.code === 0) {
+        result.code = 1;
+      }
+    }
+  }
+  return { result, sessionId };
 }
 
-async function runCodex({ prompt, cwd, allow_edits, model, effort, timeout_seconds }, requestId) {
-  const allowEdits = parseStrictAllowEdits(allow_edits);
-  const workdir = resolveWorkingDir(cwd);
-  const timeoutMs = clampTimeoutMs(timeout_seconds);
+async function runClaude(args, requestId) {
+  const allowEdits = parseStrictBool(args.allow_edits, 'allow_edits', false);
+  const workdir = resolveWorkingDir(args.cwd);
+  const timeoutMs = clampTimeoutMs(args.timeout_seconds);
+
+  const execute = async () => {
+    const state = resolveThreadState('claude', workdir, args);
+    let { result, sessionId } = await execClaudeOnce({
+      prompt: args.prompt,
+      workdir,
+      allowEdits,
+      model: args.model,
+      effort: args.effort,
+      resumeId: state.resumeId,
+      ephemeral: state.ephemeral,
+      timeoutMs,
+      requestId,
+    });
+
+    let note = '';
+    if (
+      state.resumeId &&
+      !allowEdits &&
+      !result.timedOut &&
+      result.code !== 0 &&
+      isMissingSessionError(`${result.stdout}\n${result.stderr}`)
+    ) {
+      if (!state.ephemeral) clearThreadSession(workdir, state.threadName, 'claude');
+      ({ result, sessionId } = await execClaudeOnce({
+        prompt: args.prompt,
+        workdir,
+        allowEdits,
+        model: args.model,
+        effort: args.effort,
+        resumeId: null,
+        ephemeral: state.ephemeral,
+        timeoutMs,
+        requestId,
+      }));
+      note = '(Previous Claude session was missing; started a fresh persistent session.)';
+    }
+
+    const formatted = formatAgentResult('Claude Code (claude)', result);
+    if (!formatted.isError && sessionId && !state.ephemeral) {
+      saveThreadSession(workdir, state.threadName, 'claude', sessionId);
+    }
+    if (!formatted.isError && !state.ephemeral) {
+      formatted.text = appendThreadFooter(formatted.text, 'claude', state.threadName, sessionId, note);
+    }
+    return formatted;
+  };
+
+  if (args.ephemeral === true) return execute();
+  return withThreadLock(workdir, slugifyThreadName(args.thread), 'claude', execute);
+}
+
+async function execCodexOnce({ prompt, workdir, allowEdits, model, effort, resumeId, ephemeral, timeoutMs, requestId }) {
   const { command, prefixArgs } = resolveCodex();
-  const fullPrompt = wrapPromptWithContext(prompt, CONFIG.client, allowEdits);
+  const fullPrompt = wrapPromptWithContext(prompt, CONFIG.client, allowEdits, Boolean(resumeId));
+  const sandboxMode = allowEdits ? 'workspace-write' : 'read-only';
 
   const tmpOut = path.join(
     os.tmpdir(),
     `llm-mesh-codex-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.txt`
   );
 
-  const args = [
-    ...prefixArgs,
-    'exec',
-    '-s',
-    allowEdits ? 'workspace-write' : 'read-only',
-    '--approvals-reviewer',
-    'auto-review',
-    '-C',
-    workdir,
-    '--skip-git-repo-check',
-    '--ephemeral',
-    '--color',
-    'never',
-    '-o',
-    tmpOut,
-  ];
+  let args;
+  if (resumeId && !ephemeral) {
+    // codex exec resume does not accept -s, -C, or --color; enforce sandbox via -c and spawn cwd
+    args = [
+      ...prefixArgs,
+      'exec',
+      'resume',
+      resumeId,
+      '-c',
+      `sandbox_mode="${sandboxMode}"`,
+      '--approvals-reviewer',
+      'auto-review',
+      '--skip-git-repo-check',
+      '--json',
+      '-o',
+      tmpOut,
+    ];
+  } else {
+    args = [
+      ...prefixArgs,
+      'exec',
+      '-s',
+      sandboxMode,
+      '--approvals-reviewer',
+      'auto-review',
+      '-C',
+      workdir,
+      '--skip-git-repo-check',
+      '--color',
+      'never',
+      '-o',
+      tmpOut,
+    ];
+    if (ephemeral) {
+      args.push('--ephemeral');
+    } else {
+      args.push('--json');
+    }
+  }
 
   if (model && typeof model === 'string') {
     args.push('-m', model);
@@ -500,14 +773,26 @@ async function runCodex({ prompt, cwd, allow_edits, model, effort, timeout_secon
       requestId,
     });
 
+    let sessionId = resumeId || null;
+    let parsedMsg = '';
+    if (!ephemeral) {
+      const parsed = parseCodexJsonl(result.stdout);
+      if (parsed.threadId) sessionId = parsed.threadId;
+      if (parsed.lastAgentMessage) parsedMsg = parsed.lastAgentMessage;
+    }
+
     if (fs.existsSync(tmpOut)) {
       const cleanLastMessage = fs.readFileSync(tmpOut, 'utf8').trim();
       if (cleanLastMessage) {
         result.stdout = cleanLastMessage;
+      } else if (parsedMsg) {
+        result.stdout = parsedMsg;
       }
+    } else if (parsedMsg) {
+      result.stdout = parsedMsg;
     }
 
-    return formatAgentResult('OpenAI Codex (codex)', result);
+    return { result, sessionId };
   } finally {
     try {
       if (fs.existsSync(tmpOut)) fs.unlinkSync(tmpOut);
@@ -515,6 +800,62 @@ async function runCodex({ prompt, cwd, allow_edits, model, effort, timeout_secon
       // ignore temp cleanup failure
     }
   }
+}
+
+async function runCodex(args, requestId) {
+  const allowEdits = parseStrictBool(args.allow_edits, 'allow_edits', false);
+  const workdir = resolveWorkingDir(args.cwd);
+  const timeoutMs = clampTimeoutMs(args.timeout_seconds);
+
+  const execute = async () => {
+    const state = resolveThreadState('codex', workdir, args);
+    let { result, sessionId } = await execCodexOnce({
+      prompt: args.prompt,
+      workdir,
+      allowEdits,
+      model: args.model,
+      effort: args.effort,
+      resumeId: state.resumeId,
+      ephemeral: state.ephemeral,
+      timeoutMs,
+      requestId,
+    });
+
+    let note = '';
+    if (
+      state.resumeId &&
+      !allowEdits &&
+      !result.timedOut &&
+      result.code !== 0 &&
+      isMissingSessionError(`${result.stdout}\n${result.stderr}`)
+    ) {
+      if (!state.ephemeral) clearThreadSession(workdir, state.threadName, 'codex');
+      ({ result, sessionId } = await execCodexOnce({
+        prompt: args.prompt,
+        workdir,
+        allowEdits,
+        model: args.model,
+        effort: args.effort,
+        resumeId: null,
+        ephemeral: state.ephemeral,
+        timeoutMs,
+        requestId,
+      }));
+      note = '(Previous Codex thread was missing; started a fresh persistent thread.)';
+    }
+
+    const formatted = formatAgentResult('OpenAI Codex (codex)', result);
+    if (!formatted.isError && sessionId && !state.ephemeral) {
+      saveThreadSession(workdir, state.threadName, 'codex', sessionId);
+    }
+    if (!formatted.isError && !state.ephemeral) {
+      formatted.text = appendThreadFooter(formatted.text, 'codex', state.threadName, sessionId, note);
+    }
+    return formatted;
+  };
+
+  if (args.ephemeral === true) return execute();
+  return withThreadLock(workdir, slugifyThreadName(args.thread), 'codex', execute);
 }
 
 function formatAgentResult(label, result) {
@@ -581,6 +922,31 @@ const COMMON_TOOL_SCHEMA = {
       type: 'string',
       description:
         'Optional absolute path to the project/workspace directory the consulted agent should inspect.',
+    },
+    thread: {
+      type: 'string',
+      description:
+        'Persistent conversation thread name (defaults to "default" per workspace cwd). Reuse the same name (e.g. "my-game") to keep all follow-ups in ONE conversation.',
+    },
+    session_id: {
+      type: 'string',
+      description:
+        'Optional existing conversation/session ID (from list_recent_sessions or a prior call) to resume/attach to directly.',
+    },
+    project: {
+      type: 'string',
+      description:
+        'Optional Antigravity project name or ID (used by ask_antigravity when starting a new conversation).',
+    },
+    reset_thread: {
+      type: 'boolean',
+      default: false,
+      description: 'Set true to discard the stored session for this thread and start a fresh conversation.',
+    },
+    ephemeral: {
+      type: 'boolean',
+      default: false,
+      description: 'Set true for a one-off stateless call without saving or resuming a thread.',
     },
     allow_edits: {
       type: 'boolean',
@@ -752,6 +1118,20 @@ const LOCAL_TOOLS = [
       },
     },
   },
+  {
+    name: 'list_threads',
+    description:
+      'List active persistent llm-mesh conversation threads and their mapped Antigravity, Claude Code, and Codex session IDs (uses ZERO LLM quota).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cwd: {
+          type: 'string',
+          description: 'Optional workspace path substring filter.',
+        },
+      },
+    },
+  },
 ];
 
 function getEnabledAgents() {
@@ -781,6 +1161,25 @@ function buildToolList() {
           cwd: {
             type: 'string',
             description: 'Optional absolute path to the project/workspace directory to inspect.',
+          },
+          thread: {
+            type: 'string',
+            description:
+              'Optional persistent thread name (defaults to "default" per workspace cwd) so both peers stay in their own single conversation across follow-ups.',
+          },
+          project: {
+            type: 'string',
+            description: 'Optional Antigravity project name or ID when starting a new Antigravity conversation.',
+          },
+          reset_thread: {
+            type: 'boolean',
+            default: false,
+            description: 'Set true to start fresh conversations for this thread.',
+          },
+          ephemeral: {
+            type: 'boolean',
+            default: false,
+            description: 'Set true for a one-off stateless panel call.',
           },
           timeout_seconds: {
             type: 'number',
@@ -898,6 +1297,8 @@ async function handleLocalTool(id, toolName, args) {
       payload = saveHandoff(args, CONFIG.client);
     } else if (toolName === 'load_handoff') {
       payload = loadHandoff(args);
+    } else if (toolName === 'list_threads') {
+      payload = listThreads(args);
     } else if (toolName === 'check_usage') {
       const target = typeof args.agent === 'string' ? args.agent.toLowerCase().trim() : 'all';
       if (!['all', 'antigravity', 'codex', 'claude'].includes(target)) {
@@ -941,7 +1342,8 @@ async function handleToolCall(id, params) {
     toolName === 'read_session' ||
     toolName === 'save_handoff' ||
     toolName === 'load_handoff' ||
-    toolName === 'check_usage'
+    toolName === 'check_usage' ||
+    toolName === 'list_threads'
   ) {
     await handleLocalTool(id, toolName, args);
     return;
@@ -976,6 +1378,10 @@ async function handleToolCall(id, params) {
           {
             prompt: args.prompt,
             cwd: args.cwd,
+            thread: args.thread,
+            project: args.project,
+            reset_thread: args.reset_thread,
+            ephemeral: args.ephemeral,
             allow_edits: false,
             timeout_seconds: args.timeout_seconds,
           },

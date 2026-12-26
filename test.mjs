@@ -14,6 +14,14 @@ import {
   parseCliArgs,
   updateCodexTomlContent,
 } from './setup.mjs';
+import {
+  clearThreadSession,
+  listThreads,
+  loadThreadSession,
+  saveThreadSession,
+  stripSessionPrefix,
+  withThreadLock,
+} from './threads.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SERVER_PATH = path.join(__dirname, 'server.mjs');
@@ -91,6 +99,7 @@ async function runTests() {
       'save_handoff',
       'load_handoff',
       'check_usage',
+      'list_threads',
     ]);
     await client.close();
     console.log('PASS: Antigravity exposes delegation + session/handoff tools');
@@ -109,6 +118,7 @@ async function runTests() {
       'save_handoff',
       'load_handoff',
       'check_usage',
+      'list_threads',
     ]);
     await client.close();
     console.log('PASS: Claude Code exposes ask_antigravity + session/handoff tools');
@@ -129,6 +139,7 @@ async function runTests() {
       'save_handoff',
       'load_handoff',
       'check_usage',
+      'list_threads',
     ]);
     await client.close();
     console.log('PASS: Codex exposes ask_antigravity, ask_claude, ask_panel + session/handoff tools');
@@ -343,6 +354,50 @@ async function runTests() {
     assert.ok(content.includes('keep_me = true'), 'Indented following TOML section must be preserved');
     assert.equal((content.match(/mcp_servers\.(?:"llm_mesh"|llm_mesh)\]/g) || []).length, 1, 'No duplicate llm_mesh header');
     console.log('PASS: setup.mjs expands ~, rejects missing flag values, and safely preserves TOML sections & env');
+  }
+
+  // 13. Persistent thread store, prefix stripping, cross-process lock, and list_threads
+  {
+    const tmpThreads = fs.mkdtempSync(path.join(os.tmpdir(), 'llm-mesh-threads-test-'));
+    try {
+      const fakeCwd = path.join(os.homedir(), 'my-test-game');
+      assert.equal(stripSessionPrefix('antigravity:abc-123', 'antigravity'), 'abc-123');
+      assert.equal(stripSessionPrefix('codex:def-456', 'codex'), 'def-456');
+      assert.throws(() => stripSessionPrefix('claude:xyz', 'codex'), /belongs to "claude"/i);
+
+      saveThreadSession(fakeCwd, 'Main Workflow', 'antigravity', 'conv-111', { project: 'MyGame' }, tmpThreads);
+      saveThreadSession(fakeCwd, 'Main Workflow', 'codex', 'thread-222', {}, tmpThreads);
+      saveThreadSession(fakeCwd, 'Main Workflow', 'claude', 'sess-333', {}, tmpThreads);
+
+      const loadedAgy = loadThreadSession(fakeCwd, 'Main Workflow', 'antigravity', tmpThreads);
+      assert.equal(loadedAgy.session_id, 'conv-111');
+      assert.equal(loadedAgy.project, 'MyGame');
+
+      const listed = listThreads({ cwd: 'my-test-game' }, tmpThreads);
+      assert.equal(listed.count, 1);
+      assert.equal(listed.threads[0].sessions.antigravity.session_id, 'antigravity:conv-111');
+      assert.equal(listed.threads[0].sessions.codex.session_id, 'codex:thread-222');
+      assert.equal(listed.threads[0].sessions.claude.session_id, 'claude:sess-333');
+
+      // Verify lock serialization
+      let lockHit = false;
+      await withThreadLock(
+        fakeCwd,
+        'Main Workflow',
+        'codex',
+        async () => {
+          lockHit = true;
+        },
+        { rootOverride: tmpThreads }
+      );
+      assert.equal(lockHit, true);
+
+      clearThreadSession(fakeCwd, 'Main Workflow', 'claude', tmpThreads);
+      assert.equal(loadThreadSession(fakeCwd, 'Main Workflow', 'claude', tmpThreads), null);
+      console.log('PASS: Persistent threads store, lock, prefix stripping, reset, and list_threads work');
+    } finally {
+      fs.rmSync(tmpThreads, { recursive: true, force: true });
+    }
   }
 
   console.log('\nAll llm-mesh-mcp tests passed!');

@@ -6,15 +6,21 @@ Keep this file handy whenever you forget what to say—just copy, paste, and swa
 
 ---
 
-## 1. Start a 3-LLM Workflow (from Claude Code)
+## 1. Start (or Continue) a Persistent 3-LLM Workflow
 
-Paste this into an existing or new **Claude Code** chat:
+All three tools now **stay in ONE conversation per workspace/thread by default** (no more spawning a brand-new chat on every message!).
 
-> Save a shared handoff note via `llm-mesh` (`save_handoff`) with `project: "<Your Project>"`, our current `cwd`, what we've built so far, key decisions, and our next steps.
+Paste this into **Claude Code** (or **Antigravity** / **Codex**):
+
+> Use `llm-mesh` with `thread: "<Your Project>"` and our `cwd` (and `project: "<Your Project>"` for Antigravity) so everyone stays in ONE persistent conversation.
 >
-> Then consult both **Antigravity** (using `ask_antigravity` with our `cwd`) and **Codex** (using the Codex plugin) in read-only mode to review our current architecture and suggest the cleanest workflow / division of work for the next milestones.
->
-> Combine everyone's feedback into one prioritized plan and update the `<Your Project>` handoff note.
+> First save a shared handoff note (`save_handoff`) with what we've built so far, key decisions, and next steps. Then consult both peers in read-only mode to review our architecture and divide up the next milestones.
+
+**Attach to an already-started Antigravity, Claude, or Codex conversation:**
+> List my recent sessions (`list_recent_sessions`), grab the `session_id` for my `<Your Project>` chat, and pass that `session_id` with `thread: "<Your Project>"` to `ask_antigravity` / `ask_claude` / `ask_codex` so future messages stay inside that exact conversation.
+
+**Start fresh on a thread anytime:**
+> Call `ask_codex` (or `ask_claude` / `ask_antigravity` / `ask_panel`) with `thread: "<Your Project>"` and `reset_thread: true`.
 
 *(Bonus in Claude Code: run `/codex:transfer` anytime to spin up a persistent, resumable Codex chat directly from your current Claude Code thread.)*
 
