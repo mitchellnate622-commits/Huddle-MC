@@ -1,0 +1,12 @@
+{
+  "name": "llm-mesh-mcp",
+  "version": "1.0.0",
+  "description": "Local zero-dependency MCP bridge connecting Antigravity (agy), Claude Code (claude), and OpenAI Codex (codex).",
+  "type": "module",
+  "main": "server.mjs",
+  "scripts": {
+    "setup": "node setup.mjs",
+    "test": "node test.mjs",
+    "sync-plugins": "node sync-claude-plugins.mjs"
+  }
+}

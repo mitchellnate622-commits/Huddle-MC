@@ -1,0 +1,14 @@
+# OS & editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs & temp files
+*.log
+*.tmp
+*.tmp-*
+
+# Local environment / dependencies (repo has zero dependencies)
+.env
+.env.*
+node_modules/
