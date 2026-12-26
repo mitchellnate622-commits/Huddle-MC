@@ -70,6 +70,15 @@ By default, `ask_antigravity`, `ask_claude`, `ask_codex`, and `ask_panel` **stay
 * **`ephemeral: true`** — Run a one-off stateless call without saving or resuming a thread.
 * **`list_threads`** — Inspect all active persistent thread mappings in `~/.llm-mesh/threads/`.
 
+**Pulling an `llm-mesh` thread into Claude Desktop or Codex Desktop GUI:**
+Because Claude Desktop and Codex Desktop hide headless CLI runs (`claude -p` / `codex exec`) from their GUI sidebars, open **New chat** in either app and paste:
+> `Run list_threads via llm-mesh, read the "<thread-name>" session (read_session), and continue from there.`
+
+Or jump straight into the exact CLI session in PowerShell / Terminal:
+* **Claude Code:** `claude --resume <session-id>`
+* **Codex:** `codex resume <session-id>`
+* **Antigravity:** `agy --conversation <conversation-id>`
+
 ### Built-In Safety Guardrails
 * **Recursion Guard:** Cross-agent calls increment `LLM_MESH_DEPTH` and block nested delegation (`maxDepth = 1`) and nested handoff writes so agents cannot loop infinitely.
 * **Read-Only by Default:** `ask_antigravity`, `ask_claude`, `ask_codex`, and `ask_panel` all default to read-only mode (`allow_edits: false`). File edits only happen when `allow_edits: true` (strict boolean) is explicitly passed.

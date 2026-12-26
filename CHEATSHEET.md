@@ -16,6 +16,11 @@ Paste this into **Claude Code** (or **Antigravity** / **Codex**):
 >
 > First save a shared handoff note (`save_handoff`) with what we've built so far, key decisions, and next steps. Then consult both peers in read-only mode to review our architecture and divide up the next milestones.
 
+**Pull a background `llm-mesh` thread into Claude Desktop or Codex Desktop GUI:**
+> Run `list_threads` via `llm-mesh`, read the `"<thread-name>"` session (`read_session`), and continue from there.
+
+*(Or resume the exact CLI session in terminal: `claude --resume <id>`, `codex resume <id>`, or `agy --conversation <id>`.)*
+
 **Attach to an already-started Antigravity, Claude, or Codex conversation:**
 > List my recent sessions (`list_recent_sessions`), grab the `session_id` for my `<Your Project>` chat, and pass that `session_id` with `thread: "<Your Project>"` to `ask_antigravity` / `ask_claude` / `ask_codex` so future messages stay inside that exact conversation.
 
