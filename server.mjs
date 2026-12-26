@@ -233,6 +233,17 @@ function buildChildEnv(targetAgent) {
   return env;
 }
 
+function isAppInstallDir(dirPath) {
+  const low = String(dirPath || '').replace(/\\/g, '/').toLowerCase();
+  return (
+    low.includes('/appdata/local/programs/') ||
+    low.includes('/program files/') ||
+    low.includes('/program files (x86)/') ||
+    low.includes('/windows/system32') ||
+    low.includes('/windowsapps/')
+  );
+}
+
 function resolveWorkingDir(cwdArg) {
   if (cwdArg && typeof cwdArg === 'string') {
     const resolved = path.resolve(cwdArg);
@@ -243,7 +254,7 @@ function resolveWorkingDir(cwdArg) {
   }
   try {
     const current = process.cwd();
-    if (fs.existsSync(current)) return current;
+    if (fs.existsSync(current) && !isAppInstallDir(current)) return current;
   } catch {
     // fallback below
   }
