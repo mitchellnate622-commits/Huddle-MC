@@ -16,7 +16,7 @@ Connect **Google Antigravity (`agy`)**, **Claude Code (`claude`)**, and **OpenAI
 
 You don't need to configure JSON or TOML files by hand.
 
-### Step 1: Make sure you have Node.js (v18+) and at least 2 of these CLIs signed in
+### Step 1: Make sure you have at least 2 of these CLIs signed in
 * **Google Antigravity CLI:** `agy login`
 * **Claude Code:** `claude` *(sign in / `/login`)*
 * **OpenAI Codex CLI:** `codex login`
@@ -36,7 +36,10 @@ Open **[CHEATSHEET.md](./CHEATSHEET.md)** whenever you want ready-to-paste promp
 # Part 2 — For AI Agents (Full Install, Setup & Operating Runbook)
 
 > **Instructions for Antigravity, Claude Code, or Codex when a user asks you to install `llm-mesh-mcp`:**
-> Follow Steps 1–6 in order. Never guess paths or edit configs by hand—use `setup.mjs` (which auto-detects installed CLIs, preserves existing configs/permissions/symlinks, and handles 2-of-3 or 3-of-3 setups cleanly).
+> Follow Steps 0–6 in order. Never guess paths or edit configs by hand—use `setup.mjs` (which auto-detects installed CLIs, preserves existing configs/permissions/symlinks, and handles 2-of-3 or 3-of-3 setups cleanly).
+
+### Step 0 — Ensure Node.js (v18+) and Git are installed
+Check `node -v` and `git --version`. If Node.js v18+ is missing, install it first with the user's permission (`winget install OpenJS.NodeJS.LTS` on Windows, `brew install node` on macOS, or the system package manager on Linux).
 
 ### Step 1 — Clone the repository to a permanent local folder
 Choose a clean local path (do **not** clone into a OneDrive/Google Drive synced folder; only handoff notes should be cloud-synced):
