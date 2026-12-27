@@ -11,6 +11,7 @@
  */
 
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -24,6 +25,7 @@ import {
   saveHandoff,
 } from './sessions.mjs';
 import {
+  canonicalizeThreadCwd,
   clearThreadSession,
   listThreads,
   loadThreadSession,
@@ -73,7 +75,33 @@ function parseArgs(argv) {
 
 const CONFIG = parseArgs(process.argv.slice(2));
 const CURRENT_DEPTH = Number.parseInt(process.env.LLM_MESH_DEPTH || '0', 10) || 0;
-const CALLER_CHAIN = process.env.LLM_MESH_CHAIN || CONFIG.client;
+let CALLER_CHAIN = process.env.LLM_MESH_CHAIN || CONFIG.client;
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function adaptClientFromHandshake(clientInfoName) {
+  const raw = String(clientInfoName || '').trim().toLowerCase();
+  if (!raw) return;
+
+  // Guard against Codex Desktop's External Agent Sync copying Claude's `--client claude`
+  // MCP config into ~/.codex/config.toml: if the connected MCP host identifies itself as
+  // Codex, automatically switch this server instance into Codex client mode.
+  let detected = null;
+  if (raw.includes('codex')) detected = 'codex';
+  else if (raw.includes('claude')) detected = 'claude';
+  else if (raw.includes('antigravity') || raw === 'agy') detected = 'antigravity';
+
+  if (detected && detected !== CONFIG.client && CONFIG.client !== 'unknown') {
+    const prev = CONFIG.client;
+    CONFIG.client = detected;
+    CONFIG.exclude.add(detected);
+    CONFIG.exclude.delete(prev);
+    if (!process.env.LLM_MESH_CHAIN) {
+      CALLER_CHAIN = detected;
+    }
+    log(`Adapted client mode from "${prev}" to "${detected}" based on MCP clientInfo "${clientInfoName}"`);
+  }
+}
 
 function log(msg) {
   process.stderr.write(`[llm-mesh-mcp:${CONFIG.client}] ${msg}\n`);
@@ -414,18 +442,31 @@ function parseCodexJsonl(stdout) {
   return { threadId, lastAgentMessage };
 }
 
-function wrapPromptWithContext(prompt, callerName, allowEdits, isResumed = false) {
+function formatHuddleTitle(threadName, workdir) {
+  const cleanThread = slugifyThreadName(threadName);
+  const folder = path.basename(canonicalizeThreadCwd(workdir || HOME)) || 'workspace';
+  const raw =
+    cleanThread === 'default'
+      ? `Huddle: ${folder}`
+      : `Huddle: ${cleanThread} (${folder})`;
+  return raw.replace(/[\r\n]+/g, ' ').slice(0, 80);
+}
+
+function wrapPromptWithContext(prompt, callerName, allowEdits, isResumed = false, huddleTitle = '') {
   const modeNote = allowEdits
     ? 'You have permission to edit files in the working directory for this handoff.'
     : 'You are in READ-ONLY consultation mode. Do not attempt to modify files; provide a direct, thorough analysis or review.';
   if (isResumed) {
     return [
-      `[Follow-up in cross-agent thread from ${callerName} | ${allowEdits ? 'EDIT mode' : 'READ-ONLY mode'}]`,
+      `[Follow-up in Huddle thread from ${callerName} | ${allowEdits ? 'EDIT mode' : 'READ-ONLY mode'}]`,
       prompt,
     ].join('\n\n');
   }
+  const header = huddleTitle
+    ? `[${huddleTitle}] (from ${callerName})`
+    : `[Cross-agent consultation from ${callerName}]`;
   return [
-    `[Cross-agent consultation from ${callerName}]`,
+    header,
     modeNote,
     'Do not call back into other LLM bridge tools; answer directly.',
     '',
@@ -433,9 +474,16 @@ function wrapPromptWithContext(prompt, callerName, allowEdits, isResumed = false
   ].join('\n');
 }
 
-async function execAntigravityOnce({ prompt, workdir, allowEdits, model, effort, project, resumeId, timeoutMs, requestId }) {
+function missingSessionCheckText(result) {
+  const err = String(result.stderr || '');
+  // Only scan a bounded prefix of stdout on failure so huge model prose never misfires
+  const out = result.code !== 0 ? String(result.stdout || '').slice(0, 2000) : '';
+  return `${err}\n${out}`;
+}
+
+async function execAntigravityOnce({ prompt, workdir, allowEdits, model, effort, project, resumeId, huddleTitle, timeoutMs, requestId }) {
   const { command, prefixArgs } = resolveAgy();
-  const fullPrompt = wrapPromptWithContext(prompt, CONFIG.client, allowEdits, Boolean(resumeId));
+  const fullPrompt = wrapPromptWithContext(prompt, CONFIG.client, allowEdits, Boolean(resumeId), huddleTitle);
 
   // Avoid --disable-slash-commands so --mode plan actually takes effect.
   // Always use --print=<prompt> so prompts starting with "--" are never parsed as flags.
@@ -507,6 +555,7 @@ async function runAntigravity(args, requestId) {
   const execute = async () => {
     const state = resolveThreadState('antigravity', workdir, args);
     const effectiveProject = project || state.savedRecord?.project || null;
+    const huddleTitle = formatHuddleTitle(state.threadName, workdir);
 
     let { result, sessionId } = await execAntigravityOnce({
       prompt: args.prompt,
@@ -516,6 +565,7 @@ async function runAntigravity(args, requestId) {
       effort: args.effort,
       project: effectiveProject,
       resumeId: state.resumeId,
+      huddleTitle,
       timeoutMs,
       requestId,
     });
@@ -526,7 +576,7 @@ async function runAntigravity(args, requestId) {
       !allowEdits &&
       !result.timedOut &&
       result.code !== 0 &&
-      isMissingSessionError(`${result.stdout}\n${result.stderr}`)
+      isMissingSessionError(missingSessionCheckText(result))
     ) {
       if (!state.ephemeral) clearThreadSession(workdir, state.threadName, 'antigravity');
       ({ result, sessionId } = await execAntigravityOnce({
@@ -537,6 +587,7 @@ async function runAntigravity(args, requestId) {
         effort: args.effort,
         project: effectiveProject,
         resumeId: null,
+        huddleTitle,
         timeoutMs,
         requestId,
       }));
@@ -557,9 +608,27 @@ async function runAntigravity(args, requestId) {
   return withThreadLock(workdir, slugifyThreadName(args.thread), 'antigravity', execute);
 }
 
-async function execClaudeOnce({ prompt, workdir, allowEdits, model, effort, resumeId, ephemeral, timeoutMs, requestId }) {
+async function execClaudeOnce({
+  prompt,
+  workdir,
+  allowEdits,
+  model,
+  effort,
+  resumeId,
+  createSessionId,
+  sessionName,
+  ephemeral,
+  timeoutMs,
+  requestId,
+}) {
   const { command, prefixArgs } = resolveClaude();
-  const fullPrompt = wrapPromptWithContext(prompt, CONFIG.client, allowEdits, Boolean(resumeId));
+  const fullPrompt = wrapPromptWithContext(
+    prompt,
+    CONFIG.client,
+    allowEdits,
+    Boolean(resumeId),
+    sessionName
+  );
 
   const args = [
     ...prefixArgs,
@@ -574,6 +643,13 @@ async function execClaudeOnce({ prompt, workdir, allowEdits, model, effort, resu
     args.push('--no-session-persistence');
   } else if (resumeId) {
     args.push('--resume', resumeId);
+  } else {
+    if (createSessionId && UUID_RE.test(createSessionId)) {
+      args.push('--session-id', createSessionId);
+    }
+    if (sessionName) {
+      args.push('--name', sessionName);
+    }
   }
 
   if (model && typeof model === 'string' && model.trim()) {
@@ -593,7 +669,7 @@ async function execClaudeOnce({ prompt, workdir, allowEdits, model, effort, resu
     requestId,
   });
 
-  let sessionId = resumeId || null;
+  let sessionId = resumeId || createSessionId || null;
   if (!ephemeral) {
     const parsed = parseJsonObjectFromStdout(result.stdout);
     if (parsed) {
@@ -618,6 +694,16 @@ async function runClaude(args, requestId) {
 
   const execute = async () => {
     const state = resolveThreadState('claude', workdir, args);
+    const huddleTitle = formatHuddleTitle(state.threadName, workdir);
+
+    // Pre-assign & persist a stable UUID before spawning a new Claude session so a
+    // failed/timed-out Turn 1 never leaves an orphan .jsonl that causes Turn 2 to duplicate.
+    let createSessionId = null;
+    if (!state.ephemeral && !state.resumeId) {
+      createSessionId = crypto.randomUUID();
+      saveThreadSession(workdir, state.threadName, 'claude', createSessionId);
+    }
+
     let { result, sessionId } = await execClaudeOnce({
       prompt: args.prompt,
       workdir,
@@ -625,6 +711,8 @@ async function runClaude(args, requestId) {
       model: args.model,
       effort: args.effort,
       resumeId: state.resumeId,
+      createSessionId,
+      sessionName: huddleTitle,
       ephemeral: state.ephemeral,
       timeoutMs,
       requestId,
@@ -633,12 +721,16 @@ async function runClaude(args, requestId) {
     let note = '';
     if (
       state.resumeId &&
-      !allowEdits &&
       !result.timedOut &&
       result.code !== 0 &&
-      isMissingSessionError(`${result.stdout}\n${result.stderr}`)
+      isMissingSessionError(missingSessionCheckText(result))
     ) {
-      if (!state.ephemeral) clearThreadSession(workdir, state.threadName, 'claude');
+      // Reuse the same UUID when valid so Claude recreates the exact same transcript path
+      // (no duplicate chat imported into Codex Desktop); safe even in edit mode since no work ran.
+      const reuseId = UUID_RE.test(state.resumeId) ? state.resumeId : crypto.randomUUID();
+      if (!state.ephemeral) {
+        saveThreadSession(workdir, state.threadName, 'claude', reuseId);
+      }
       ({ result, sessionId } = await execClaudeOnce({
         prompt: args.prompt,
         workdir,
@@ -646,11 +738,13 @@ async function runClaude(args, requestId) {
         model: args.model,
         effort: args.effort,
         resumeId: null,
+        createSessionId: reuseId,
+        sessionName: huddleTitle,
         ephemeral: state.ephemeral,
         timeoutMs,
         requestId,
       }));
-      note = '(Previous Claude session was missing; started a fresh persistent session.)';
+      note = '(Previous Claude session was missing; recreated persistent session cleanly.)';
     }
 
     const formatted = formatAgentResult('Claude Code (claude)', result);
@@ -667,9 +761,9 @@ async function runClaude(args, requestId) {
   return withThreadLock(workdir, slugifyThreadName(args.thread), 'claude', execute);
 }
 
-async function execCodexOnce({ prompt, workdir, allowEdits, model, effort, resumeId, ephemeral, timeoutMs, requestId }) {
+async function execCodexOnce({ prompt, workdir, allowEdits, model, effort, resumeId, huddleTitle, ephemeral, timeoutMs, requestId }) {
   const { command, prefixArgs } = resolveCodex();
-  const fullPrompt = wrapPromptWithContext(prompt, CONFIG.client, allowEdits, Boolean(resumeId));
+  const fullPrompt = wrapPromptWithContext(prompt, CONFIG.client, allowEdits, Boolean(resumeId), huddleTitle);
   const sandboxMode = allowEdits ? 'workspace-write' : 'read-only';
 
   const tmpOut = path.join(
@@ -773,6 +867,7 @@ async function runCodex(args, requestId) {
 
   const execute = async () => {
     const state = resolveThreadState('codex', workdir, args);
+    const huddleTitle = formatHuddleTitle(state.threadName, workdir);
     let { result, sessionId } = await execCodexOnce({
       prompt: args.prompt,
       workdir,
@@ -780,6 +875,7 @@ async function runCodex(args, requestId) {
       model: args.model,
       effort: args.effort,
       resumeId: state.resumeId,
+      huddleTitle,
       ephemeral: state.ephemeral,
       timeoutMs,
       requestId,
@@ -791,7 +887,7 @@ async function runCodex(args, requestId) {
       !allowEdits &&
       !result.timedOut &&
       result.code !== 0 &&
-      isMissingSessionError(`${result.stdout}\n${result.stderr}`)
+      isMissingSessionError(missingSessionCheckText(result))
     ) {
       if (!state.ephemeral) clearThreadSession(workdir, state.threadName, 'codex');
       ({ result, sessionId } = await execCodexOnce({
@@ -801,6 +897,7 @@ async function runCodex(args, requestId) {
         model: args.model,
         effort: args.effort,
         resumeId: null,
+        huddleTitle,
         ephemeral: state.ephemeral,
         timeoutMs,
         requestId,
@@ -1421,6 +1518,7 @@ async function handleMessage(msg) {
   try {
     switch (method) {
       case 'initialize': {
+        adaptClientFromHandshake(params?.clientInfo?.name);
         const clientVersion = params?.protocolVersion || '2024-11-05';
         sendResult(id, {
           protocolVersion: clientVersion,

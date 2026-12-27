@@ -26,12 +26,49 @@ export function getThreadsRoot(override) {
   return path.join(HOME, '.llm-mesh', 'threads');
 }
 
+function safeRealpath(p) {
+  const resolved = path.resolve(p || HOME);
+  try {
+    return fs.realpathSync.native(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+/**
+ * Canonicalizes a working directory so subdirectories inside the same Git repo,
+ * trailing slashes, symlinks/junctions, and Windows casing all map to ONE thread scope.
+ */
+export function canonicalizeThreadCwd(cwd) {
+  const real = safeRealpath(cwd || HOME);
+  const homeReal = safeRealpath(HOME);
+  const normCmp = (s) => (process.platform === 'win32' ? s.toLowerCase() : s);
+
+  // Do not climb above HOME if someone runs directly in HOME
+  if (normCmp(real) === normCmp(homeReal)) return real;
+
+  let cur = real;
+  while (true) {
+    try {
+      if (fs.existsSync(path.join(cur, '.git'))) {
+        return cur;
+      }
+    } catch {
+      // ignore permission errors while walking up
+    }
+    const parent = path.dirname(cur);
+    if (!parent || parent === cur || normCmp(parent) === normCmp(homeReal)) break;
+    cur = parent;
+  }
+  return real;
+}
+
 function normalizeCwdKey(cwd) {
-  const resolved = path.resolve(cwd || HOME).replace(/[\\/]+$/, '');
+  const resolved = canonicalizeThreadCwd(cwd).replace(/[\\/]+$/, '');
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
-export function slugifyThreadName(name) {
+function legacySlugifyThreadName(name) {
   const raw = typeof name === 'string' && name.trim() ? name.trim() : 'default';
   const lowered = raw.toLowerCase();
   if (lowered === 'default') return 'default';
@@ -41,12 +78,29 @@ export function slugifyThreadName(name) {
     .replace(/^-+|-+$/g, '')
     .slice(0, 56);
 
-  // If normalization was lossless (already clean ASCII slug), keep it human-readable;
-  // otherwise append a short deterministic hash so distinct names never collide.
   if (base && base === lowered) {
     return base;
   }
   const hash = crypto.createHash('sha256').update(raw).digest('hex').slice(0, 6);
+  return base ? `${base}-${hash}` : `thread-${hash}`;
+}
+
+export function slugifyThreadName(name) {
+  const raw = typeof name === 'string' && name.trim() ? name.trim() : 'default';
+  // Collapse case & whitespace so "My Game", "my game", and "my-game" all map to one thread
+  const normalized = raw.toLowerCase().replace(/\s+/g, '-');
+  if (normalized === 'default') return 'default';
+
+  const base = normalized
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/-{2,}/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 56);
+
+  if (base && base === normalized) {
+    return base;
+  }
+  const hash = crypto.createHash('sha256').update(normalized).digest('hex').slice(0, 6);
   return base ? `${base}-${hash}` : `thread-${hash}`;
 }
 
@@ -88,33 +142,43 @@ function threadLockPath(cwd, threadName, agent, rootOverride) {
 }
 
 export function loadThreadSession(cwd, threadName, agent, rootOverride) {
-  const filePath = threadFilePath(cwd, threadName, agent, rootOverride);
-  if (!fs.existsSync(filePath)) return null;
-  try {
-    const rec = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    if (rec && typeof rec.session_id === 'string' && rec.session_id.trim()) {
-      return rec;
+  const scopeDir = threadScopeDir(cwd, rootOverride);
+  const candidates = [threadFilePath(cwd, threadName, agent, rootOverride)];
+  const legacySlug = legacySlugifyThreadName(threadName);
+  const newSlug = slugifyThreadName(threadName);
+  if (legacySlug !== newSlug) {
+    candidates.push(path.join(scopeDir, `${legacySlug}.${agent}.json`));
+  }
+
+  for (const filePath of candidates) {
+    if (!fs.existsSync(filePath)) continue;
+    try {
+      const rec = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      if (rec && typeof rec.session_id === 'string' && rec.session_id.trim()) {
+        return rec;
+      }
+    } catch {
+      // ignore corrupt record
     }
-  } catch {
-    // ignore corrupt record
   }
   return null;
 }
 
 export function saveThreadSession(cwd, threadName, agent, sessionId, extra = {}, rootOverride) {
   if (!sessionId || typeof sessionId !== 'string') return null;
-  const dir = threadScopeDir(cwd, rootOverride);
+  const canonicalCwd = canonicalizeThreadCwd(cwd);
+  const dir = threadScopeDir(canonicalCwd, rootOverride);
   fs.mkdirSync(dir, { recursive: true });
 
-  const filePath = threadFilePath(cwd, threadName, agent, rootOverride);
+  const filePath = threadFilePath(canonicalCwd, threadName, agent, rootOverride);
   const now = new Date().toISOString();
-  const prev = loadThreadSession(cwd, threadName, agent, rootOverride);
+  const prev = loadThreadSession(canonicalCwd, threadName, agent, rootOverride);
 
   const record = {
     schema_version: 1,
     thread: slugifyThreadName(threadName),
     agent,
-    cwd: path.resolve(cwd || HOME),
+    cwd: canonicalCwd,
     session_id: sessionId.trim(),
     project: extra.project || prev?.project || null,
     created_at: prev?.created_at || now,
@@ -128,11 +192,18 @@ export function saveThreadSession(cwd, threadName, agent, sessionId, extra = {},
 }
 
 export function clearThreadSession(cwd, threadName, agent, rootOverride) {
-  const filePath = threadFilePath(cwd, threadName, agent, rootOverride);
-  try {
-    if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
-  } catch {
-    // ignore
+  const scopeDir = threadScopeDir(cwd, rootOverride);
+  const paths = [threadFilePath(cwd, threadName, agent, rootOverride)];
+  const legacySlug = legacySlugifyThreadName(threadName);
+  if (legacySlug !== slugifyThreadName(threadName)) {
+    paths.push(path.join(scopeDir, `${legacySlug}.${agent}.json`));
+  }
+  for (const filePath of paths) {
+    try {
+      if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+    } catch {
+      // ignore
+    }
   }
 }
 
@@ -208,7 +279,7 @@ export async function withThreadLock(cwd, threadName, agent, fn, { waitMs = 1500
 
   if (!acquired) {
     throw new Error(
-      `Another call is already active on thread "${slugifyThreadName(threadName)}" for ${agent}. Retry shortly or pass a different thread name.`
+      `Another call is already active on thread "${slugifyThreadName(threadName)}" for ${agent}. Retry shortly so everything stays in the same conversation.`
     );
   }
 

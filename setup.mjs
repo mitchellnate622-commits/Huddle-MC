@@ -249,25 +249,37 @@ export function updateCodexTomlContent(
 ) {
   const lines = existingContent ? existingContent.split(/\r?\n/) : [];
   const keptLines = [];
-  const preservedEnv = {};
+  const preservedUnderscoreEnv = {};
+  const preservedHyphenEnv = {};
 
   let skippingSection = false;
-  let inMeshEnvSection = false;
+  let envTarget = null;
 
   for (const line of lines) {
     const trimmed = line.trim();
     const header = normalizeTomlHeader(trimmed);
     if (header !== null) {
-      inMeshEnvSection = header === 'mcp_servers.llm_mesh.env';
-      skippingSection = header === 'mcp_servers.llm_mesh' || inMeshEnvSection;
-      if (!skippingSection) keptLines.push(line);
+      if (header === 'mcp_servers.llm_mesh.env') {
+        envTarget = preservedUnderscoreEnv;
+        skippingSection = true;
+      } else if (header === 'mcp_servers.llm-mesh.env') {
+        envTarget = preservedHyphenEnv;
+        skippingSection = true;
+      } else if (header === 'mcp_servers.llm_mesh' || header === 'mcp_servers.llm-mesh') {
+        envTarget = null;
+        skippingSection = true;
+      } else {
+        envTarget = null;
+        skippingSection = false;
+        keptLines.push(line);
+      }
       continue;
     }
 
-    if (inMeshEnvSection) {
+    if (envTarget) {
       const kv = trimmed.match(/^([A-Za-z0-9_-]+)\s*=\s*(.+)$/);
       if (kv) {
-        preservedEnv[kv[1]] = parseTomlStringValue(kv[2]);
+        envTarget[kv[1]] = parseTomlStringValue(kv[2]);
       }
       continue;
     }
@@ -277,11 +289,14 @@ export function updateCodexTomlContent(
     }
   }
 
-  const mergedEnv = { ...preservedEnv, ...envOverrides };
+  // Merge preserved env so Codex's own overrides (legacy llm_mesh.env) win over imported llm-mesh.env
+  const mergedEnv = { ...preservedHyphenEnv, ...preservedUnderscoreEnv, ...envOverrides };
   const finalArgs = clientArgs || [serverPath, '--client', 'codex'];
 
+  // Use the same hyphenated "llm-mesh" key as Claude Code & Antigravity so Codex Desktop's
+  // External Agent Sync does not create a second duplicate server alongside [mcp_servers.llm_mesh].
   const blockLines = [
-    '[mcp_servers.llm_mesh]',
+    '[mcp_servers.llm-mesh]',
     `command = ${tomlLiteral(nodeBin)}`,
     `args = [${finalArgs.map(tomlLiteral).join(', ')}]`,
     'startup_timeout_sec = 30',
@@ -291,7 +306,7 @@ export function updateCodexTomlContent(
   const envEntries = Object.entries(mergedEnv);
   if (envEntries.length > 0) {
     blockLines.push('');
-    blockLines.push('[mcp_servers.llm_mesh.env]');
+    blockLines.push('[mcp_servers.llm-mesh.env]');
     for (const [k, v] of envEntries) {
       blockLines.push(`${k} = ${tomlLiteral(String(v))}`);
     }
@@ -307,7 +322,7 @@ export function updateCodexTomlContent(
 
 function sanitizePrevEnv(prevEnv) {
   const cleaned = { ...prevEnv };
-  for (const key of ['AGY_BIN', 'CLAUDE_BIN', 'CODEX_BIN', 'CODEX_JS']) {
+  for (const key of ['AGY_BIN', 'CLAUDE_BIN', 'CLAUDE_JS', 'CODEX_BIN', 'CODEX_JS']) {
     if (cleaned[key] && !fs.existsSync(cleaned[key])) {
       delete cleaned[key];
     }

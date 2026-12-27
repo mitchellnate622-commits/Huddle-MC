@@ -430,6 +430,14 @@ async function runTests() {
       'LLM_MESH_HANDOFF_DIR = "C:\\\\OneDrive\\\\#handoffs" # trailing comment',
       "AGY_BIN = 'C:\\custom\\agy.exe'",
       '',
+      '[mcp_servers.llm-mesh]',
+      "command = 'imported-claude-node'",
+      'args = ["server.mjs", "--client", "claude"]',
+      '',
+      '[mcp_servers.llm-mesh.env]',
+      "AGY_BIN = 'C:\\stale\\agy.exe'",
+      "CLAUDE_EXTRA = 'from-hyphen'",
+      '',
       '  [other_indented_section]',
       'keep_me = true',
       '',
@@ -444,10 +452,12 @@ async function runTests() {
     });
     assert.equal(mergedEnv.LLM_MESH_HANDOFF_DIR, 'C:\\OneDrive\\#handoffs');
     assert.equal(mergedEnv.AGY_BIN, 'C:\\custom\\agy.exe');
+    assert.equal(mergedEnv.CLAUDE_EXTRA, 'from-hyphen');
     assert.ok(content.includes('keep_me = true'));
     assert.ok(content.includes('[[skills.config]]'));
-    assert.equal((content.match(/mcp_servers\.(?:"llm_mesh"|llm_mesh)\]/g) || []).length, 1);
-    console.log('PASS: setup.mjs 2-of-3 auto-selection, ~ expansion, TOML # in quotes, and [[arrays]] work');
+    assert.equal((content.match(/\[mcp_servers\.(?:"llm_mesh"|llm_mesh|"llm-mesh"|llm-mesh)\]/g) || []).length, 1);
+    assert.ok(content.includes('[mcp_servers.llm-mesh]'));
+    console.log('PASS: setup.mjs 2-of-3 auto-selection, ~ expansion, TOML # in quotes, [[arrays]], & llm-mesh dedup work');
   }
 
   // 7. Persistent threads store, token-safe locking, prefix stripping, collision-free slugs, list_threads
@@ -487,10 +497,21 @@ async function runTests() {
       assert.equal(loadThreadSession(fakeCwd, 'Main Workflow', 'claude', tmpThreads), null);
 
       assert.notEqual(slugifyThreadName('game 1'), slugifyThreadName('game_1'));
+      assert.equal(slugifyThreadName('My Game'), slugifyThreadName('my game'));
+      assert.equal(slugifyThreadName('My Game'), slugifyThreadName('my-game'));
       assert.notEqual(slugifyThreadName('日本語'), slugifyThreadName('한국어'));
       assert.equal(slugifyThreadName('default'), 'default');
 
-      console.log('PASS: Persistent threads store, token-safe lock, collision-free slugs, and list_threads work');
+      // Git-root canonicalization: subdir inside a git repo shares ONE thread with repo root
+      const fakeRepo = path.join(tmpThreads, 'my-git-repo');
+      const fakeSub = path.join(fakeRepo, 'src', 'nested');
+      fs.mkdirSync(path.join(fakeRepo, '.git'), { recursive: true });
+      fs.mkdirSync(fakeSub, { recursive: true });
+      saveThreadSession(fakeRepo, 'shared', 'claude', '11111111-1111-4111-8111-111111111111', {}, tmpThreads);
+      const fromSub = loadThreadSession(fakeSub, 'shared', 'claude', tmpThreads);
+      assert.equal(fromSub?.session_id, '11111111-1111-4111-8111-111111111111');
+
+      console.log('PASS: Persistent threads store, git-root dedup, token-safe lock, slugs, and list_threads work');
     } finally {
       fs.rmSync(tmpThreads, { recursive: true, force: true });
     }
@@ -588,7 +609,97 @@ process.stdin.on('end', () => {
       assert.equal(cancelRes.result.isError, true, 'Cancelled call should settle with error');
 
       await client.close();
-      console.log('PASS: Cross-OS mock CLI 2-turn resume, omitted-effort preservation, missing-rollout recovery, & cancel cleanup work');
+
+      // Verify Claude pre-assigned UUID + --name on Turn 1, --resume (without --name) on Turn 2,
+      // failed Turn 1 recovery into the SAME UUID, and initialize clientInfo Codex auto-guard
+      const mockClaudeJs = path.join(tmpMock, 'mock-claude.js');
+      const claudeStateFile = path.join(tmpMock, 'claude-calls.json');
+      fs.writeFileSync(
+        mockClaudeJs,
+        `
+const fs = require('fs');
+const args = process.argv.slice(2);
+const stateFile = ${JSON.stringify(claudeStateFile)};
+const calls = fs.existsSync(stateFile) ? JSON.parse(fs.readFileSync(stateFile, 'utf8')) : [];
+const idx = (f) => { const i = args.indexOf(f); return i !== -1 ? args[i + 1] : null; };
+const rec = {
+  sessionId: idx('--session-id'),
+  resume: idx('--resume'),
+  name: idx('--name'),
+  ephemeral: args.includes('--no-session-persistence'),
+};
+let stdin = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (c) => (stdin += c));
+process.stdin.on('end', () => {
+  rec.firstLine = stdin.split(/\\r?\\n/)[0];
+  calls.push(rec);
+  fs.writeFileSync(stateFile, JSON.stringify(calls), 'utf8');
+  if (stdin.includes('FAIL_FIRST_TURN')) {
+    process.stderr.write('simulated crash before write\\n');
+    process.exit(1);
+  }
+  if (rec.resume && stdin.includes('MISSING_ON_DISK') && calls.filter((c) => c.resume === rec.resume).length === 1) {
+    process.stderr.write('Error: No conversation found with session ID ' + rec.resume + '\\n');
+    process.exit(1);
+  }
+  const sid = rec.resume || rec.sessionId || 'ephemeral';
+  if (rec.ephemeral) {
+    console.log('EPHEMERAL_OK');
+  } else {
+    console.log(JSON.stringify({ session_id: sid, result: JSON.stringify(rec), is_error: false }));
+  }
+});
+`,
+        'utf8'
+      );
+
+      // Launch with --client claude, but handshake as Codex Desktop to verify auto-adaptation guard!
+      const adaptedClient = startClient(['--client', 'claude'], {
+        CLAUDE_JS: mockClaudeJs,
+        LLM_MESH_THREADS_DIR: tmpThreads,
+      });
+      await adaptedClient.request('initialize', {
+        protocolVersion: '2025-03-26',
+        clientInfo: { name: 'codex-desktop', version: '1.0.0' },
+      });
+      const adaptedTools = (await adaptedClient.request('tools/list')).result.tools.map((t) => t.name);
+      assert.ok(adaptedTools.includes('ask_claude'), 'Codex handshake should expose ask_claude');
+      assert.ok(!adaptedTools.includes('ask_codex'), 'Codex handshake should hide ask_codex');
+
+      // Failed Turn 1 pre-assigns a UUID; Turn 2 (missing on disk) recovers into the SAME UUID!
+      const cFail = await adaptedClient.request('tools/call', {
+        name: 'ask_claude',
+        arguments: { cwd: tmpMock, thread: 'My Feature', prompt: 'FAIL_FIRST_TURN' },
+      });
+      assert.equal(cFail.result.isError, true);
+
+      const cRecover = await adaptedClient.request('tools/call', {
+        name: 'ask_claude',
+        arguments: { cwd: tmpMock, thread: 'my-feature', allow_edits: true, prompt: 'MISSING_ON_DISK' },
+      });
+      assert.equal(cRecover.result.isError, false, cRecover.result.content[0].text);
+
+      // Turn 3 resumes the same UUID WITHOUT passing --name (preserving manual renames)
+      const cTurn3 = await adaptedClient.request('tools/call', {
+        name: 'ask_claude',
+        arguments: { cwd: tmpMock, thread: 'my feature', prompt: 'follow up' },
+      });
+      assert.equal(cTurn3.result.isError, false, cTurn3.result.content[0].text);
+
+      const calls = JSON.parse(fs.readFileSync(claudeStateFile, 'utf8'));
+      assert.equal(calls.length, 4); // failed t1, missing resume, recreated same UUID, resumed t3
+      const assignedUuid = calls[0].sessionId;
+      assert.ok(assignedUuid, 'Turn 1 must pre-assign --session-id');
+      assert.match(calls[0].name || '', /^Huddle: my-feature \(/);
+      assert.match(calls[0].firstLine || '', /^\[Huddle: my-feature \(/);
+      assert.equal(calls[1].resume, assignedUuid, 'Turn 2 must attempt --resume with pre-assigned UUID');
+      assert.equal(calls[2].sessionId, assignedUuid, 'Missing-session recovery must reuse the SAME UUID');
+      assert.equal(calls[3].resume, assignedUuid, 'Turn 3 must resume the SAME UUID');
+      assert.equal(calls[3].name, null, 'Resumed turns must NOT pass --name');
+
+      await adaptedClient.close();
+      console.log('PASS: Cross-OS mock CLI 2-turn resume, Claude pre-assigned UUID + --name, Codex clientInfo guard, & cancel cleanup work');
     } finally {
       fs.rmSync(tmpMock, { recursive: true, force: true });
     }
@@ -629,6 +740,7 @@ process.stdin.on('end', () => {
       };
       delete cleanEnv.AGY_BIN;
       delete cleanEnv.CLAUDE_BIN;
+      delete cleanEnv.CLAUDE_JS;
       delete cleanEnv.CODEX_BIN;
       delete cleanEnv.CODEX_JS;
       const setupRes = spawnSync(process.execPath, [path.join(__dirname, 'setup.mjs')], {

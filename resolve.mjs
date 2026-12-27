@@ -52,9 +52,14 @@ function isExecutableFile(p) {
 }
 
 function firstExisting(candidates, requireExecutable = true) {
-  const check = requireExecutable ? isExecutableFile : isReadableFile;
   for (const p of candidates) {
-    if (check(p)) return p;
+    if (!p) continue;
+    const ok = /\.(?:c|m)?js$/i.test(p)
+      ? isReadableFile(p)
+      : requireExecutable
+        ? isExecutableFile(p)
+        : isReadableFile(p);
+    if (ok) return p;
   }
   return null;
 }
@@ -97,6 +102,13 @@ function parseNodeEntryFromCmdShim(shimPath) {
   return null;
 }
 
+function toLaunchTarget(resolvedPath) {
+  if (/\.(?:c|m)?js$/i.test(resolvedPath)) {
+    return { found: true, command: process.execPath, prefixArgs: [resolvedPath], resolvedPath };
+  }
+  return { found: true, command: resolvedPath, prefixArgs: [], resolvedPath };
+}
+
 export function resolveAgy() {
   const winGetDir = path.join(
     HOME,
@@ -114,7 +126,7 @@ export function resolveAgy() {
       ? [winGetDir, path.join(HOME, '.local', 'bin', 'agy.exe')]
       : [path.join(HOME, '.local', 'bin', 'agy'), '/opt/homebrew/bin/agy', '/usr/local/bin/agy']),
   ]);
-  if (direct) return { found: true, command: direct, prefixArgs: [], resolvedPath: direct };
+  if (direct) return toLaunchTarget(direct);
 
   const hits = locateOnPath('agy');
   for (const hit of hits) {
@@ -129,6 +141,9 @@ export function resolveAgy() {
 }
 
 export function resolveClaude() {
+  if (process.env.CLAUDE_JS && isReadableFile(process.env.CLAUDE_JS)) {
+    return { found: true, command: process.execPath, prefixArgs: [process.env.CLAUDE_JS], resolvedPath: process.env.CLAUDE_JS };
+  }
   const direct = firstExisting([
     process.env.CLAUDE_BIN,
     ...(process.platform === 'win32'
@@ -143,7 +158,7 @@ export function resolveClaude() {
           '/usr/local/bin/claude',
         ]),
   ]);
-  if (direct) return { found: true, command: direct, prefixArgs: [], resolvedPath: direct };
+  if (direct) return toLaunchTarget(direct);
 
   const hits = locateOnPath('claude');
   for (const hit of hits) {
