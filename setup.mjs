@@ -87,15 +87,6 @@ function writeJsonAtomic(filePath, obj, dryRun) {
   fs.renameSync(tmp, filePath);
 }
 
-function hasCodexPluginInClaude() {
-  try {
-    const settings = readJsonSafe(path.join(HOME, '.claude', 'settings.json'), {});
-    return Boolean(settings?.enabledPlugins?.['codex@openai-codex']);
-  } catch {
-    return false;
-  }
-}
-
 function tomlLiteral(str) {
   if (!str.includes("'") && !str.includes('\n') && !str.includes('\r')) return `'${str}'`;
   return JSON.stringify(str);
@@ -291,10 +282,7 @@ function main() {
       ? claudeCfg.mcpServers['llm-mesh'].env
       : {};
   const mergedClaudeEnv = { ...prevClaudeEnv, ...envOverrides };
-  const excludeCodex = hasCodexPluginInClaude();
-  const claudeArgs = excludeCodex
-    ? [SERVER_PATH, '--client', 'claude', '--exclude', 'claude,codex']
-    : [SERVER_PATH, '--client', 'claude'];
+  const claudeArgs = [SERVER_PATH, '--client', 'claude'];
   claudeCfg.mcpServers['llm-mesh'] = {
     type: 'stdio',
     command: NODE_BIN,
@@ -302,9 +290,7 @@ function main() {
     env: mergedClaudeEnv,
   };
   writeJsonAtomic(claudePath, claudeCfg, opts.dryRun);
-  console.log(
-    `OK Claude Code: ${claudePath} (${excludeCodex ? 'kept codex@openai-codex plugin' : 'exposed ask_antigravity + ask_codex'})`
-  );
+  console.log(`OK Claude Code: ${claudePath} (exposes ask_antigravity, ask_codex, ask_panel)`);
 
   // 3. Codex (~/.codex/config.toml)
   const codexPath = path.join(HOME, '.codex', 'config.toml');

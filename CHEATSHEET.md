@@ -27,8 +27,6 @@ Paste this into **Claude Code** (or **Antigravity** / **Codex**):
 **Start fresh on a thread anytime:**
 > Call `ask_codex` (or `ask_claude` / `ask_antigravity` / `ask_panel`) with `thread: "<Your Project>"` and `reset_thread: true`.
 
-*(Bonus in Claude Code: run `/codex:transfer` anytime to spin up a persistent, resumable Codex chat directly from your current Claude Code thread.)*
-
 ---
 
 ## 2. Hit a Usage Limit? Switch Apps Instantly (Zero Quota)

@@ -43,7 +43,7 @@ node setup.mjs --handoff-dir "~/OneDrive/llm-mesh-handoffs"
 
 **What `setup.mjs` does automatically:**
 * Registers `llm-mesh` in **Antigravity** (`~/.gemini/config/mcp_config.json`)
-* Registers `llm-mesh` in **Claude Code** (`~/.claude.json`) — automatically keeps `codex@openai-codex` if installed so there are zero duplicate Codex tools
+* Registers `llm-mesh` in **Claude Code** (`~/.claude.json`) with `ask_antigravity`, `ask_codex`, and `ask_panel`
 * Registers `llm_mesh` in **Codex** (`~/.codex/config.toml`) safely without touching your other MCP servers
 * Preserves existing `LLM_MESH_HANDOFF_DIR` and custom `*_BIN` overrides on re-runs
 * Automatically syncs portable Claude Code plugins if `~/.claude/plugins/synced` exists on that machine (pass `--skip-plugins` to skip)
@@ -58,7 +58,7 @@ Close and reopen **Antigravity**, **Claude Code**, and **Codex** (on Windows, al
 | App | Live Delegation Tools | Zero-Quota Local Tools |
 | :--- | :--- | :--- |
 | **Antigravity** | `ask_claude`, `ask_codex`, `ask_panel` *(both in parallel)* | `list_recent_sessions`, `read_session`, `save_handoff`, `load_handoff`, `check_usage`, `list_threads` |
-| **Claude Code** | `ask_antigravity` *(plus your `codex@openai-codex` plugin)* | `list_recent_sessions`, `read_session`, `save_handoff`, `load_handoff`, `check_usage`, `list_threads` |
+| **Claude Code** | `ask_antigravity`, `ask_codex`, `ask_panel` *(both in parallel)* | `list_recent_sessions`, `read_session`, `save_handoff`, `load_handoff`, `check_usage`, `list_threads` |
 | **Codex** | `ask_antigravity`, `ask_claude`, `ask_panel` *(both in parallel)* | `list_recent_sessions`, `read_session`, `save_handoff`, `load_handoff`, `check_usage`, `list_threads` |
 
 ### Persistent Conversations (One Thread Per Project!)
