@@ -87,24 +87,41 @@ const HOME = os.homedir();
 
 const activeRequests = new Map(); // requestId -> Set<ChildProcess>
 
-function killProcessTree(child) {
-  if (!child || child.exitCode !== null) return;
+function killProcessTree(child, { immediate = false } = {}) {
+  if (!child) return;
+  const pid = child.pid;
+
+  if (process.platform !== 'win32') {
+    // On POSIX, always signal the entire detached process group (-pid) even if the
+    // direct group leader already exited, so surviving grandchildren are cleaned up.
+    const sendGroup = (sig) => {
+      if (!pid) return;
+      try {
+        process.kill(-pid, sig);
+      } catch {
+        // ESRCH if group is already gone
+      }
+    };
+    if (immediate) {
+      sendGroup('SIGKILL');
+      return;
+    }
+    sendGroup('SIGTERM');
+    setTimeout(() => sendGroup('SIGKILL'), 3000).unref?.();
+    return;
+  }
+
+  if (child.exitCode !== null) return;
   const fallbackKill = () => {
     try {
-      if (child.exitCode === null) {
-        if (process.platform !== 'win32' && child.pid) {
-          process.kill(-child.pid, 'SIGKILL');
-        } else {
-          child.kill('SIGKILL');
-        }
-      }
+      if (child.exitCode === null) child.kill('SIGKILL');
     } catch {
       // ignore
     }
   };
-  if (process.platform === 'win32' && child.pid) {
+  if (pid) {
     try {
-      const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+      const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
         windowsHide: true,
         stdio: 'ignore',
       });
@@ -117,16 +134,7 @@ function killProcessTree(child) {
       // fall through
     }
   }
-  try {
-    if (process.platform !== 'win32' && child.pid) {
-      process.kill(-child.pid, 'SIGTERM');
-    } else {
-      child.kill('SIGTERM');
-    }
-  } catch {
-    // ignore
-  }
-  setTimeout(fallbackKill, 3000);
+  fallbackKill();
 }
 
 function buildChildEnv(targetAgent) {
@@ -1467,11 +1475,20 @@ process.stdin.on('data', (chunk) => {
   }
 });
 
-process.stdin.on('end', () => {
+let shuttingDown = false;
+function shutdown(exitCode = 0) {
+  if (shuttingDown) return;
+  shuttingDown = true;
   for (const set of activeRequests.values()) {
     for (const child of set) {
-      killProcessTree(child);
+      killProcessTree(child, { immediate: true });
     }
   }
-  process.exit(0);
-});
+  activeRequests.clear();
+  process.exit(exitCode);
+}
+
+process.stdin.on('end', () => shutdown(0));
+for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
+  process.on(sig, () => shutdown(0));
+}

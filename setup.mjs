@@ -22,7 +22,19 @@ import { getClaudeJsonPath, getCodexHome, resolveAgentCli } from './resolve.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HOME = os.homedir();
-const NODE_BIN = process.execPath;
+function resolveStableNodeBin(execPath = process.execPath) {
+  // On macOS Homebrew, process.execPath often points to a versioned Cellar path
+  // (e.g. /opt/homebrew/Cellar/node/22.x.x/bin/node) that breaks after `brew upgrade`.
+  // Prefer the stable /opt/<formula>/... symlink when it exists.
+  const cellarMatch = execPath.match(/^(.*)\/Cellar\/([^/]+)\/[^/]+(\/.*)$/);
+  if (cellarMatch) {
+    const stable = `${cellarMatch[1]}/opt/${cellarMatch[2]}${cellarMatch[3]}`;
+    if (fs.existsSync(stable)) return stable;
+  }
+  return execPath;
+}
+
+const NODE_BIN = resolveStableNodeBin(process.execPath);
 const SERVER_PATH = path.join(__dirname, 'server.mjs');
 const SYNC_SCRIPT = path.join(__dirname, 'sync-claude-plugins.mjs');
 
@@ -145,14 +157,28 @@ function writeFileSafeAtomic(filePath, content, dryRun) {
   }
   let targetPath = filePath;
   let existingMode = null;
-  if (fs.existsSync(filePath)) {
+
+  let lstat = null;
+  try {
+    lstat = fs.lstatSync(filePath);
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+  }
+
+  if (lstat && lstat.isSymbolicLink()) {
     try {
       targetPath = fs.realpathSync(filePath);
       existingMode = fs.statSync(targetPath).mode;
     } catch {
-      targetPath = filePath;
+      // Dangling symlink: resolve link target relative to symlink's parent directory
+      // so we create the target file instead of replacing the symlink itself.
+      const linkTarget = fs.readlinkSync(filePath);
+      targetPath = path.resolve(path.dirname(filePath), linkTarget);
     }
+  } else if (lstat) {
+    existingMode = lstat.mode;
   }
+
   fs.mkdirSync(path.dirname(targetPath), { recursive: true });
   const tmp = `${targetPath}.tmp-${process.pid}-${Math.random().toString(16).slice(2, 6)}`;
   fs.writeFileSync(tmp, content, existingMode !== null ? { encoding: 'utf8', mode: existingMode } : 'utf8');
@@ -279,6 +305,16 @@ export function updateCodexTomlContent(
   };
 }
 
+function sanitizePrevEnv(prevEnv) {
+  const cleaned = { ...prevEnv };
+  for (const key of ['AGY_BIN', 'CLAUDE_BIN', 'CODEX_BIN', 'CODEX_JS']) {
+    if (cleaned[key] && !fs.existsSync(cleaned[key])) {
+      delete cleaned[key];
+    }
+  }
+  return cleaned;
+}
+
 function buildResolvedBinaryEnv(detected, selected) {
   const env = {};
   if (selected.includes('antigravity') && detected.antigravity?.resolvedPath) {
@@ -353,10 +389,11 @@ function main() {
     const agyPath = path.join(HOME, '.gemini', 'config', 'mcp_config.json');
     const agyCfg = readJsonSafe(agyPath, {});
     if (!agyCfg.mcpServers || typeof agyCfg.mcpServers !== 'object') agyCfg.mcpServers = {};
-    const prevEnv =
+    const prevEnv = sanitizePrevEnv(
       agyCfg.mcpServers['llm-mesh']?.env && typeof agyCfg.mcpServers['llm-mesh'].env === 'object'
         ? agyCfg.mcpServers['llm-mesh'].env
-        : {};
+        : {}
+    );
     const mergedEnv = { ...resolvedBinEnv, ...prevEnv, ...handoffEnv };
     const args = buildClientArgs(SERVER_PATH, 'antigravity', unselected);
     agyCfg.mcpServers['llm-mesh'] = {
@@ -372,10 +409,11 @@ function main() {
     const claudePath = getClaudeJsonPath();
     const claudeCfg = readJsonSafe(claudePath, {});
     if (!claudeCfg.mcpServers || typeof claudeCfg.mcpServers !== 'object') claudeCfg.mcpServers = {};
-    const prevEnv =
+    const prevEnv = sanitizePrevEnv(
       claudeCfg.mcpServers['llm-mesh']?.env && typeof claudeCfg.mcpServers['llm-mesh'].env === 'object'
         ? claudeCfg.mcpServers['llm-mesh'].env
-        : {};
+        : {}
+    );
     const mergedEnv = { ...resolvedBinEnv, ...prevEnv, ...handoffEnv };
     const args = buildClientArgs(SERVER_PATH, 'claude', unselected);
     claudeCfg.mcpServers['llm-mesh'] = {

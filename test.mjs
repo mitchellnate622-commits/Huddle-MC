@@ -80,12 +80,16 @@ function startClient(args, extraEnv = {}) {
     });
   }
 
+  function notify(method, params = {}) {
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`);
+  }
+
   async function close() {
     child.stdin.end();
     await new Promise((r) => child.on('close', r));
   }
 
-  return { request, close };
+  return { request, notify, close };
 }
 
 function buildSyntheticSessionFixtures() {
@@ -572,8 +576,19 @@ process.stdin.on('end', () => {
       assert.match(recovered.result.content[0].text, /Previous Codex thread was missing/i);
       assert.match(recovered.result.content[0].text, /"isResume":false/);
 
+      // Verify cancellation kills running child cleanly without hanging
+      const sleepReq = client.request('tools/call', {
+        name: 'ask_codex',
+        arguments: { cwd: tmpMock, ephemeral: true, prompt: 'TRIGGER_SLEEP' },
+      });
+      await new Promise((r) => setTimeout(r, 250));
+      // Send notifications/cancelled for the active request id (id=5: init=1, t1=2, t2=3, recovered=4, sleep=5)
+      client.notify('notifications/cancelled', { requestId: 5 });
+      const cancelRes = await sleepReq;
+      assert.equal(cancelRes.result.isError, true, 'Cancelled call should settle with error');
+
       await client.close();
-      console.log('PASS: Cross-OS mock CLI 2-turn resume, omitted-effort preservation, and missing-rollout recovery work');
+      console.log('PASS: Cross-OS mock CLI 2-turn resume, omitted-effort preservation, missing-rollout recovery, & cancel cleanup work');
     } finally {
       fs.rmSync(tmpMock, { recursive: true, force: true });
     }
@@ -605,15 +620,20 @@ process.stdin.on('end', () => {
       fs.symlinkSync(realCfg, linkCfg);
 
       const { spawnSync } = await import('node:child_process');
+      const cleanEnv = {
+        ...process.env,
+        HOME: fakeHome,
+        PATH: `${fakeBin}:/usr/bin:/bin`,
+        CLAUDE_CONFIG_DIR: fakeClaudeDir,
+        CODEX_HOME: path.join(tmpPosix, 'codex-home'),
+      };
+      delete cleanEnv.AGY_BIN;
+      delete cleanEnv.CLAUDE_BIN;
+      delete cleanEnv.CODEX_BIN;
+      delete cleanEnv.CODEX_JS;
       const setupRes = spawnSync(process.execPath, [path.join(__dirname, 'setup.mjs')], {
         encoding: 'utf8',
-        env: {
-          ...process.env,
-          HOME: fakeHome,
-          PATH: `${fakeBin}:${process.env.PATH || ''}`,
-          CLAUDE_CONFIG_DIR: fakeClaudeDir,
-          CODEX_HOME: path.join(tmpPosix, 'codex-home'),
-        },
+        env: cleanEnv,
       });
       assert.equal(setupRes.status, 0, `setup.mjs failed on ${process.platform}:\n${setupRes.stdout}\n${setupRes.stderr}`);
       assert.ok(fs.lstatSync(linkCfg).isSymbolicLink(), 'Symlinked .claude.json must remain a symlink');

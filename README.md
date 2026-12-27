@@ -1,9 +1,11 @@
 # Huddle-MC *(Cross Huddle Mesh Call)*
 
+[![CI](https://github.com/mitchellnate622-commits/Huddle-MC/actions/workflows/ci.yml/badge.svg)](https://github.com/mitchellnate622-commits/Huddle-MC/actions/workflows/ci.yml)
+
 Connect **Google Antigravity (`agy`)**, **Claude Code (`claude`)**, and **OpenAI Codex (`codex`)** into a local **2-way or 3-way mesh** using your existing subscriptions—**zero extra API keys, zero npm dependencies, zero telemetry, 100% local.**
 
 > ### Platform & Support Disclaimer
-> * **Tested on Windows 11:** Built and verified on Windows. macOS and Linux paths/process handling are implemented on a **best-effort basis and have not been live-tested yet** (I don't own a Mac or Linux machine—bug reports and PRs from macOS/Linux users are very welcome!).
+> * **CI Verified on Windows, Ubuntu Linux, and macOS:** Automated tests (MCP protocol, mock CLI multi-turn resume, cancellation cleanup, 2-of-3 auto-detection, POSIX `0600` permissions & symlinked dotfiles) run on Windows, Linux, and macOS in GitHub Actions. **Live authenticated desktop sessions have only been tested on Windows 11** (I don't own a Mac or Linux machine—bug reports and PRs from macOS/Linux users are very welcome!).
 > * **Desktop Only (No Native Mobile / iPad Support):** Huddle-MC requires local desktop CLIs (`agy`, `claude`, `codex`) and **does not run natively on phones or iPads**. *(Workaround: you can still use it from a phone or iPad by connecting to your awake desktop PC via Antigravity, Claude, or Codex Remote Control.)*
 
 ### What It Gives You

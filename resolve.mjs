@@ -31,11 +31,44 @@ export function getClaudeJsonPath() {
   return path.join(HOME, '.claude.json');
 }
 
-function firstExisting(candidates) {
+function isReadableFile(p) {
+  if (!p) return false;
+  try {
+    return fs.statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isExecutableFile(p) {
+  if (!isReadableFile(p)) return false;
+  if (process.platform === 'win32') return true;
+  try {
+    fs.accessSync(p, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function firstExisting(candidates, requireExecutable = true) {
+  const check = requireExecutable ? isExecutableFile : isReadableFile;
   for (const p of candidates) {
-    if (p && fs.existsSync(p)) return p;
+    if (check(p)) return p;
   }
   return null;
+}
+
+function normalizePathHit(hit) {
+  // Resolve ephemeral shim directories (e.g. fnm_multishells) while preserving the executable basename
+  try {
+    const realDir = fs.realpathSync(path.dirname(hit));
+    const candidate = path.join(realDir, path.basename(hit));
+    if (fs.existsSync(candidate)) return candidate;
+  } catch {
+    // keep original
+  }
+  return hit;
 }
 
 function locateOnPath(binaryName) {
@@ -45,7 +78,8 @@ function locateOnPath(binaryName) {
   return res.stdout
     .split(/\r?\n/)
     .map((l) => l.trim())
-    .filter((l) => l && fs.existsSync(l));
+    .filter((l) => isExecutableFile(l))
+    .map(normalizePathHit);
 }
 
 function parseNodeEntryFromCmdShim(shimPath) {
@@ -128,17 +162,18 @@ export function resolveClaude() {
 }
 
 export function resolveCodex() {
-  if (process.env.CODEX_JS && fs.existsSync(process.env.CODEX_JS)) {
+  if (process.env.CODEX_JS && isReadableFile(process.env.CODEX_JS)) {
     return { found: true, command: process.execPath, prefixArgs: [process.env.CODEX_JS], resolvedPath: process.env.CODEX_JS };
   }
-  if (process.env.CODEX_BIN && fs.existsSync(process.env.CODEX_BIN)) {
+  if (process.env.CODEX_BIN && isExecutableFile(process.env.CODEX_BIN)) {
     return { found: true, command: process.env.CODEX_BIN, prefixArgs: [], resolvedPath: process.env.CODEX_BIN };
   }
 
   if (process.platform === 'win32') {
-    const npmCodexJs = firstExisting([
-      path.join(HOME, 'AppData', 'Roaming', 'npm', 'node_modules', '@openai', 'codex', 'bin', 'codex.js'),
-    ]);
+    const npmCodexJs = firstExisting(
+      [path.join(HOME, 'AppData', 'Roaming', 'npm', 'node_modules', '@openai', 'codex', 'bin', 'codex.js')],
+      false
+    );
     if (npmCodexJs) {
       return { found: true, command: process.execPath, prefixArgs: [npmCodexJs], resolvedPath: npmCodexJs };
     }
