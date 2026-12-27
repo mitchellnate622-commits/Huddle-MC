@@ -1,7 +1,7 @@
 {
-  "name": "llm-mesh-mcp",
+  "name": "huddle-mc",
   "version": "1.1.0",
-  "description": "Local zero-dependency MCP bridge connecting Antigravity (agy), Claude Code (claude), and OpenAI Codex (codex) with persistent threads, zero-quota handoffs, and usage checks.",
+  "description": "Huddle-MC (Cross Huddle Mesh Call): zero-dependency local MCP bridge connecting Antigravity (agy), Claude Code (claude), and OpenAI Codex (codex) with persistent threads, zero-quota handoffs, and usage checks.",
   "license": "MIT",
   "type": "module",
   "main": "server.mjs",

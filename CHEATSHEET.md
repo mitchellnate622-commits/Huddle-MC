@@ -1,4 +1,4 @@
-# llm-mesh Copy-Paste Cheat Sheet
+# Huddle-MC Copy-Paste Cheat Sheet
 
 Keep this file handy whenever you forget what to say—just copy, paste, and swap `<Your Project>` with your project name (like `"Roblox RPG"` or `"Drift Anchor"`).
 

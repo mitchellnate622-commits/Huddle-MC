@@ -1420,7 +1420,7 @@ async function handleMessage(msg) {
             tools: {},
           },
           serverInfo: {
-            name: 'llm-mesh-mcp',
+            name: 'huddle-mc',
             version: '1.1.0',
           },
         });

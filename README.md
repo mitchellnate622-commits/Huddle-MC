@@ -1,6 +1,10 @@
-# llm-mesh-mcp
+# Huddle-MC *(Cross Huddle Mesh Call)*
 
 Connect **Google Antigravity (`agy`)**, **Claude Code (`claude`)**, and **OpenAI Codex (`codex`)** into a local **2-way or 3-way mesh** using your existing subscriptions—**zero extra API keys, zero npm dependencies, zero telemetry, 100% local.**
+
+> ### Platform & Support Disclaimer
+> * **Tested on Windows 11:** Built and verified on Windows. macOS and Linux paths/process handling are implemented on a **best-effort basis and have not been live-tested yet** (I don't own a Mac or Linux machine—bug reports and PRs from macOS/Linux users are very welcome!).
+> * **Desktop Only (No Native Mobile / iPad Support):** Huddle-MC requires local desktop CLIs (`agy`, `claude`, `codex`) and **does not run natively on phones or iPads**. *(Workaround: you can still use it from a phone or iPad by connecting to your awake desktop PC via Antigravity, Claude, or Codex Remote Control.)*
 
 ### What It Gives You
 * **Cross-Model Consultation & Parallel Panels:** Let any agent ask another for a code review, bug hunt, or second opinion—or run `ask_panel` to query two peers in parallel.
@@ -14,7 +18,7 @@ Connect **Google Antigravity (`agy`)**, **Claude Code (`claude`)**, and **OpenAI
 
 # Part 1 — For Humans (1-Prompt Install)
 
-You don't need to configure JSON or TOML files by hand.
+You don't need to install Node.js or edit JSON/TOML config files by hand.
 
 ### Step 1: Make sure you have at least 2 of these CLIs signed in
 * **Google Antigravity CLI:** `agy login`
@@ -23,19 +27,19 @@ You don't need to configure JSON or TOML files by hand.
 
 ### Step 2: Paste this single prompt into Antigravity, Claude Code, or Codex
 
-> Download and set up `llm-mesh-mcp` for me by reading the README and following **Part 2 (AI Agent Install Instructions)**: https://github.com/mitchellnate622-commits/llm-mesh-mcp
+> Download and set up `Huddle-MC` for me by reading the README and following **Part 2 (AI Agent Install Instructions)**: https://github.com/mitchellnate622-commits/Huddle-MC
 
 ### Step 3: Restart your AI apps
 Quit and reopen the apps you connected (on Windows, also right-click Codex / Claude in the system tray near the clock → **Quit** before reopening).
 
 ### Step 4: Everyday Prompts
-Open **[CHEATSHEET.md](./CHEATSHEET.md)** whenever you want ready-to-paste prompts for starting a 3-LLM workflow, switching apps when you hit a usage limit, checking quotas, or pulling a background thread into Claude Desktop / Codex Desktop.
+Open **[CHEATSHEET.md](./CHEATSHEET.md)** whenever you want ready-to-paste prompts for starting a multi-LLM workflow, switching apps when you hit a usage limit, checking quotas, or pulling a background thread into Claude Desktop / Codex Desktop.
 
 ---
 
 # Part 2 — For AI Agents (Full Install, Setup & Operating Runbook)
 
-> **Instructions for Antigravity, Claude Code, or Codex when a user asks you to install `llm-mesh-mcp`:**
+> **Instructions for Antigravity, Claude Code, or Codex when a user asks you to install `Huddle-MC`:**
 > Follow Steps 0–6 in order. Never guess paths or edit configs by hand—use `setup.mjs` (which auto-detects installed CLIs, preserves existing configs/permissions/symlinks, and handles 2-of-3 or 3-of-3 setups cleanly).
 
 ### Step 0 — Ensure Node.js (v18+) and Git are installed
@@ -44,10 +48,9 @@ Check `node -v` and `git --version`. If Node.js v18+ is missing, install it firs
 ### Step 1 — Clone the repository to a permanent local folder
 Choose a clean local path (do **not** clone into a OneDrive/Google Drive synced folder; only handoff notes should be cloud-synced):
 ```bash
-git clone https://github.com/mitchellnate622-commits/llm-mesh-mcp.git ~/llm-mesh-mcp
-cd ~/llm-mesh-mcp
+git clone https://github.com/mitchellnate622-commits/Huddle-MC.git ~/Huddle-MC
+cd ~/Huddle-MC
 ```
-*(On Windows PowerShell, `C:\Users\<user>\llm-mesh-mcp` or `~/llm-mesh-mcp` works great.)*
 
 ### Step 2 — Preview detected CLIs (`--dry-run`)
 ```bash
@@ -57,7 +60,7 @@ Review the output with the user:
 * Confirm which CLIs were detected (`antigravity`, `claude`, `codex`). At least **2** must be installed (any 2-of-3 or all 3).
 * Ask the user two brief questions before writing:
   1. Are the detected apps right (or should you pass `--only antigravity,claude` / `--exclude codex`)?
-  2. Do they want cross-PC cloud-synced handoff notes (`--handoff-dir "~/OneDrive/llm-mesh-handoffs"` or Google Drive)? *(Optional—defaults to `~/.llm-mesh/handoffs`.)*
+  2. Do they want cross-PC cloud-synced handoff notes (`--handoff-dir "~/OneDrive/huddle-mc-handoffs"` or Google Drive)? *(Optional—defaults to `~/.llm-mesh/handoffs`.)*
 
 ### Step 3 — Run setup
 ```bash
@@ -65,7 +68,7 @@ Review the output with the user:
 node setup.mjs
 
 # Optional: with cloud-synced handoffs for multiple PCs:
-node setup.mjs --handoff-dir "~/OneDrive/llm-mesh-handoffs"
+node setup.mjs --handoff-dir "~/OneDrive/huddle-mc-handoffs"
 
 # Optional: force a specific 2-of-3 combo:
 node setup.mjs --only antigravity,claude
@@ -81,7 +84,7 @@ All portable fixture tests must exit `0`. *(Optional local live quota check: `no
 ### Step 5 — Remind the user to verify logins & restart MCP
 Tell the user:
 1. Ensure each selected CLI is signed in once (`agy login`, `claude`, `codex login`).
-2. Fully restart (or refresh MCP in) each connected app so the new `llm-mesh` server loads.
+2. Fully restart (or refresh MCP in) each connected app so the new MCP server loads.
 
 ### Step 6 — Optional: Sync portable Claude Code plugins
 Only if the user explicitly asks to mirror their Claude Code plugin pack (`~/.claude/plugins/synced/`) into Antigravity and/or Codex:
@@ -121,7 +124,7 @@ node sync-claude-plugins.mjs --targets antigravity,codex
 
 ### Pulling a Background Thread Into Desktop GUIs or Terminal
 Because Claude Desktop and Codex Desktop hide headless CLI runs from their GUI sidebars, open **New chat** in either app and say:
-> `Run list_threads via llm-mesh, read the "<thread-name>" session (read_session), and continue from there.`
+> `Run list_threads, read the "<thread-name>" session (read_session), and continue from there.`
 
 Or resume directly in terminal:
 * `claude --resume <session-id>`

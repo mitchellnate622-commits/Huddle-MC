@@ -229,7 +229,7 @@ async function runTests() {
     // 3-of-3: Antigravity
     const c1 = startClient(['--client', 'antigravity']);
     const init = await c1.request('initialize', { protocolVersion: '2025-03-26' });
-    assert.equal(init.result.serverInfo.name, 'llm-mesh-mcp');
+    assert.equal(init.result.serverInfo.name, 'huddle-mc');
     const l1 = await c1.request('tools/list');
     assert.deepEqual(
       l1.result.tools.map((t) => t.name),
