@@ -241,7 +241,10 @@ function extractAntigravityCwdFromToolCalls(toolCalls) {
       }
       if (/^[A-Za-z]:[\\/]/.test(raw) || raw.startsWith('/')) {
         // If it looks like a file path (has an extension), return its parent directory
-        return /\.[A-Za-z0-9]{1,8}$/.test(raw) ? path.dirname(raw) : raw;
+        if (/\.[A-Za-z0-9]{1,8}$/.test(raw)) {
+          return raw.includes('\\') && !raw.includes('/') ? path.win32.dirname(raw) : path.posix.dirname(raw);
+        }
+        return raw;
       }
     }
   }
