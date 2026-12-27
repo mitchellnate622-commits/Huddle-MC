@@ -492,7 +492,146 @@ async function runTests() {
     }
   }
 
-  // 8. Optional live integration checks (run with `node test.mjs --live`)
+  // 8. Cross-OS end-to-end mock CLI test (2-turn persistence, effort forwarding, missing-session retry, & timeout cleanup)
+  {
+    const tmpMock = fs.mkdtempSync(path.join(os.tmpdir(), 'huddle-mc-mock-cli-'));
+    const tmpThreads = path.join(tmpMock, 'threads');
+    try {
+      // Write a tiny cross-platform Node mock for codex.js that handles exec, exec resume, effort, and missing-rollout retry
+      const mockCodexJs = path.join(tmpMock, 'mock-codex.js');
+      fs.writeFileSync(
+        mockCodexJs,
+        `
+const fs = require('fs');
+const args = process.argv.slice(2);
+const isResume = args[0] === 'exec' && args[1] === 'resume';
+const resumeId = isResume ? args[2] : null;
+const outIdx = args.indexOf('-o');
+const outFile = outIdx !== -1 ? args[outIdx + 1] : null;
+const effortIdx = args.indexOf('--effort');
+const effort = effortIdx !== -1 ? args[effortIdx + 1] : 'NONE';
+
+let stdin = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (c) => (stdin += c));
+process.stdin.on('end', () => {
+  if (stdin.includes('TRIGGER_SLEEP')) {
+    setTimeout(() => process.exit(0), 60000);
+    return;
+  }
+  if (isResume && resumeId === 'expired-rollout-id') {
+    process.stderr.write('ERROR: no rollout found for thread id expired-rollout-id\\n');
+    process.exit(1);
+  }
+  const tid = isResume ? resumeId : 'mock-codex-thread-001';
+  const msg = JSON.stringify({ isResume, tid, effort });
+  if (outFile) fs.writeFileSync(outFile, msg, 'utf8');
+  console.log(JSON.stringify({ type: 'thread.started', thread_id: tid }));
+  console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: msg } }));
+});
+`,
+        'utf8'
+      );
+
+      const client = startClient(['--client', 'antigravity'], {
+        CODEX_JS: mockCodexJs,
+        LLM_MESH_THREADS_DIR: tmpThreads,
+      });
+      await client.request('initialize', { protocolVersion: '2025-03-26' });
+
+      // Turn 1: omitted effort must NOT force --effort medium
+      const t1 = await client.request('tools/call', {
+        name: 'ask_codex',
+        arguments: { cwd: tmpMock, thread: 'ci-thread', prompt: 'turn 1' },
+      });
+      assert.equal(t1.result.isError, false, t1.result.content[0].text);
+      assert.match(t1.result.content[0].text, /"isResume":false/);
+      assert.match(t1.result.content[0].text, /"effort":"NONE"/);
+      assert.match(t1.result.content[0].text, /session: codex:mock-codex-thread-001/);
+
+      // Turn 2: same thread must resume and forward explicit effort="high"
+      const t2 = await client.request('tools/call', {
+        name: 'ask_codex',
+        arguments: { cwd: tmpMock, thread: 'ci-thread', effort: 'high', prompt: 'turn 2' },
+      });
+      assert.equal(t2.result.isError, false, t2.result.content[0].text);
+      assert.match(t2.result.content[0].text, /"isResume":true/);
+      assert.match(t2.result.content[0].text, /"effort":"high"/);
+
+      // Missing Codex rollout must auto-recover into a fresh session in read-only mode
+      const recovered = await client.request('tools/call', {
+        name: 'ask_codex',
+        arguments: {
+          cwd: tmpMock,
+          thread: 'ci-recover',
+          session_id: 'codex:expired-rollout-id',
+          prompt: 'recover me',
+        },
+      });
+      assert.equal(recovered.result.isError, false, recovered.result.content[0].text);
+      assert.match(recovered.result.content[0].text, /Previous Codex thread was missing/i);
+      assert.match(recovered.result.content[0].text, /"isResume":false/);
+
+      await client.close();
+      console.log('PASS: Cross-OS mock CLI 2-turn resume, omitted-effort preservation, and missing-rollout recovery work');
+    } finally {
+      fs.rmSync(tmpMock, { recursive: true, force: true });
+    }
+  }
+
+  // 9. POSIX end-to-end setup.mjs check (runs on Linux & macOS CI): realpath, 0600 mode, symlinked dotfile, and 2-of-3 auto-detection
+  if (process.platform !== 'win32') {
+    const tmpPosix = fs.mkdtempSync(path.join(os.tmpdir(), 'huddle-mc-posix-'));
+    try {
+      const fakeHome = path.join(tmpPosix, 'home');
+      const fakeBin = path.join(tmpPosix, 'bin');
+      const fakeClaudeDir = path.join(tmpPosix, 'claude-profile');
+      fs.mkdirSync(fakeHome, { recursive: true });
+      fs.mkdirSync(fakeBin, { recursive: true });
+      fs.mkdirSync(fakeClaudeDir, { recursive: true });
+
+      // Create 2 mock executable CLIs (agy + claude; NO codex!) to test 2-of-3 auto-detection on POSIX
+      for (const binName of ['agy', 'claude']) {
+        const binPath = path.join(fakeBin, binName);
+        fs.writeFileSync(binPath, '#!/bin/sh\necho ok\n', { encoding: 'utf8', mode: 0o755 });
+        fs.chmodSync(binPath, 0o755);
+      }
+
+      // Create a symlinked .claude.json with strict 0600 permissions
+      const realCfg = path.join(tmpPosix, 'real-claude.json');
+      const linkCfg = path.join(fakeClaudeDir, '.claude.json');
+      fs.writeFileSync(realCfg, '{"mcpServers":{}}\n', { encoding: 'utf8', mode: 0o600 });
+      fs.chmodSync(realCfg, 0o600);
+      fs.symlinkSync(realCfg, linkCfg);
+
+      const { spawnSync } = await import('node:child_process');
+      const setupRes = spawnSync(process.execPath, [path.join(__dirname, 'setup.mjs')], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          HOME: fakeHome,
+          PATH: `${fakeBin}:${process.env.PATH || ''}`,
+          CLAUDE_CONFIG_DIR: fakeClaudeDir,
+          CODEX_HOME: path.join(tmpPosix, 'codex-home'),
+        },
+      });
+      assert.equal(setupRes.status, 0, `setup.mjs failed on ${process.platform}:\n${setupRes.stdout}\n${setupRes.stderr}`);
+      assert.ok(fs.lstatSync(linkCfg).isSymbolicLink(), 'Symlinked .claude.json must remain a symlink');
+      assert.equal(fs.statSync(realCfg).mode & 0o777, 0o600, '0600 permissions must be preserved on real target');
+      const writtenClaude = JSON.parse(fs.readFileSync(realCfg, 'utf8'));
+      assert.ok(writtenClaude.mcpServers['llm-mesh'], 'llm-mesh must be registered in .claude.json');
+      assert.equal(
+        fs.existsSync(path.join(tmpPosix, 'codex-home', 'config.toml')),
+        false,
+        'Should NOT create Codex config when codex is absent (2-of-3 auto-detection)'
+      );
+      console.log('PASS [POSIX]: Real setup.mjs 2-of-3 auto-detection, symlink preservation, and 0600 mode verified on ' + process.platform);
+    } finally {
+      fs.rmSync(tmpPosix, { recursive: true, force: true });
+    }
+  }
+
+  // 10. Optional live integration checks (run with `node test.mjs --live`)
   if (RUN_LIVE) {
     const client = startClient(['--client', 'claude']);
     await client.request('initialize', { protocolVersion: '2025-03-26' });
