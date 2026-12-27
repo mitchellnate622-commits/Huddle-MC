@@ -15,13 +15,35 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { getClaudeConfigDir, getCodexHome } from './resolve.mjs';
 
 const HOME = os.homedir();
-const SYNCED_ROOT_PARENT = path.join(HOME, '.claude', 'plugins', 'synced');
+const SYNCED_ROOT_PARENT = path.join(getClaudeConfigDir(), 'plugins', 'synced');
 
 const AGY_PLUGIN_NAME = 'claude-pack';
 const AGY_PLUGIN_DIR = path.join(HOME, '.gemini', 'config', 'plugins', AGY_PLUGIN_NAME);
-const CODEX_PACK_DIR = path.join(HOME, '.codex', 'skills', 'claude-pack');
+const CODEX_PACK_DIR = path.join(getCodexHome(), 'skills', 'claude-pack');
+
+function parseSyncTargets(argv) {
+  const targets = new Set(['antigravity', 'codex']);
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--targets' && argv[i + 1]) {
+      targets.clear();
+      for (const t of argv[++i].split(',')) {
+        const clean = t.trim().toLowerCase();
+        if (clean === 'antigravity' || clean === 'codex') targets.add(clean);
+      }
+    } else if (a.startsWith('--targets=')) {
+      targets.clear();
+      for (const t of a.slice('--targets='.length).split(',')) {
+        const clean = t.trim().toLowerCase();
+        if (clean === 'antigravity' || clean === 'codex') targets.add(clean);
+      }
+    }
+  }
+  return targets;
+}
 
 // Official Marketplace or Claude-runtime-only plugins to skip when syncing
 const SKIP_PLUGIN_IDS = new Set([
@@ -358,7 +380,9 @@ function pruneStaleDirs(parentDir, keepNames) {
   }
 }
 
-function syncAll() {
+function syncAll(targets = new Set(['antigravity', 'codex'])) {
+  const syncAgy = targets.has('antigravity');
+  const syncCodex = targets.has('codex');
   const syncedAccountDir = findSyncedAccountDir();
   const pluginEntries = fs
     .readdirSync(syncedAccountDir, { withFileTypes: true })
@@ -366,10 +390,14 @@ function syncAll() {
     .sort((a, b) => a.name.localeCompare(b.name));
 
   // Ensure destination directories exist without deleting watched root folders on Windows
-  fs.mkdirSync(path.join(AGY_PLUGIN_DIR, 'skills'), { recursive: true });
-  fs.mkdirSync(path.join(AGY_PLUGIN_DIR, 'agents'), { recursive: true });
-  fs.mkdirSync(path.join(AGY_PLUGIN_DIR, 'vendor'), { recursive: true });
-  fs.mkdirSync(path.join(CODEX_PACK_DIR, '_vendor'), { recursive: true });
+  if (syncAgy) {
+    fs.mkdirSync(path.join(AGY_PLUGIN_DIR, 'skills'), { recursive: true });
+    fs.mkdirSync(path.join(AGY_PLUGIN_DIR, 'agents'), { recursive: true });
+    fs.mkdirSync(path.join(AGY_PLUGIN_DIR, 'vendor'), { recursive: true });
+  }
+  if (syncCodex) {
+    fs.mkdirSync(path.join(CODEX_PACK_DIR, '_vendor'), { recursive: true });
+  }
 
   const usedSkillNames = new Set();
   const usedAgentNames = new Set();
@@ -401,8 +429,12 @@ function syncAll() {
     for (const sup of SUPPORT_DIRS) {
       const supSrc = path.join(pluginSrcDir, sup);
       if (fs.existsSync(supSrc) && fs.statSync(supSrc).isDirectory()) {
-        copyDirFiltered(supSrc, path.join(agyVendorDir, sup), (t) => rewritePluginPaths(t, null, agyVendorPosix));
-        copyDirFiltered(supSrc, path.join(codexVendorDir, sup), (t) => rewritePluginPaths(t, null, codexVendorPosix));
+        if (syncAgy) {
+          copyDirFiltered(supSrc, path.join(agyVendorDir, sup), (t) => rewritePluginPaths(t, null, agyVendorPosix));
+        }
+        if (syncCodex) {
+          copyDirFiltered(supSrc, path.join(codexVendorDir, sup), (t) => rewritePluginPaths(t, null, codexVendorPosix));
+        }
         copiedSupportDirs++;
       }
     }
@@ -427,21 +459,23 @@ function syncAll() {
       const codexSkillDest = path.join(CODEX_PACK_DIR, skillName);
 
       // Copy whole skill folder (preserving scripts/references inside the skill)
-      copyDirFiltered(skillSrcDir, agySkillDest, (t) => rewritePluginPaths(t, agyVendorDir, agyVendorPosix));
-      copyDirFiltered(skillSrcDir, codexSkillDest, (t) => rewritePluginPaths(t, codexVendorDir, codexVendorPosix));
-
-      // Overwrite SKILL.md with normalized frontmatter matching exact folder name
       const rawSkillMd = fs.readFileSync(path.join(skillSrcDir, 'SKILL.md'), 'utf8');
-      fs.writeFileSync(
-        path.join(agySkillDest, 'SKILL.md'),
-        normalizeSkillMd(rawSkillMd, skillName, pluginSlug, agyVendorDir, agyVendorPosix),
-        'utf8'
-      );
-      fs.writeFileSync(
-        path.join(codexSkillDest, 'SKILL.md'),
-        normalizeSkillMd(rawSkillMd, skillName, pluginSlug, codexVendorDir, codexVendorPosix),
-        'utf8'
-      );
+      if (syncAgy) {
+        copyDirFiltered(skillSrcDir, agySkillDest, (t) => rewritePluginPaths(t, agyVendorDir, agyVendorPosix));
+        fs.writeFileSync(
+          path.join(agySkillDest, 'SKILL.md'),
+          normalizeSkillMd(rawSkillMd, skillName, pluginSlug, agyVendorDir, agyVendorPosix),
+          'utf8'
+        );
+      }
+      if (syncCodex) {
+        copyDirFiltered(skillSrcDir, codexSkillDest, (t) => rewritePluginPaths(t, codexVendorDir, codexVendorPosix));
+        fs.writeFileSync(
+          path.join(codexSkillDest, 'SKILL.md'),
+          normalizeSkillMd(rawSkillMd, skillName, pluginSlug, codexVendorDir, codexVendorPosix),
+          'utf8'
+        );
+      }
 
       pluginSkillCount++;
       summary.totalSkills++;
@@ -450,7 +484,7 @@ function syncAll() {
     // 2. Subagents (for Antigravity)
     const agentsDir = path.join(pluginSrcDir, 'agents');
     let pluginAgentCount = 0;
-    if (fs.existsSync(agentsDir)) {
+    if (syncAgy && fs.existsSync(agentsDir)) {
       const agentFiles = fs
         .readdirSync(agentsDir, { withFileTypes: true })
         .filter((e) => e.isFile() && e.name.endsWith('.md'))
@@ -493,26 +527,29 @@ function syncAll() {
   // Prune any stale skills/agents/vendors from prior runs without deleting watched root dirs
   const usedAgentFiles = new Set([...usedAgentNames].map((n) => `${n}.md`));
   const usedPluginSlugs = new Set(summary.syncedPlugins.map((p) => p.name));
-  pruneStaleDirs(path.join(AGY_PLUGIN_DIR, 'skills'), usedSkillNames);
-  pruneStaleDirs(path.join(AGY_PLUGIN_DIR, 'agents'), usedAgentFiles);
-  pruneStaleDirs(path.join(AGY_PLUGIN_DIR, 'vendor'), usedPluginSlugs);
-  pruneStaleDirs(CODEX_PACK_DIR, usedSkillNames);
-  pruneStaleDirs(path.join(CODEX_PACK_DIR, '_vendor'), usedPluginSlugs);
+  if (syncAgy) {
+    pruneStaleDirs(path.join(AGY_PLUGIN_DIR, 'skills'), usedSkillNames);
+    pruneStaleDirs(path.join(AGY_PLUGIN_DIR, 'agents'), usedAgentFiles);
+    pruneStaleDirs(path.join(AGY_PLUGIN_DIR, 'vendor'), usedPluginSlugs);
 
-  // Write Antigravity plugin.json (exact allowed fields)
-  const pluginManifest = {
-    name: AGY_PLUGIN_NAME,
-    displayName: 'Claude Plugin Pack',
-    version: '1.0.0',
-    description: `Skills and subagents synced from ${summary.syncedPlugins.length} portable Claude Code plugins (${summary.syncedPlugins.map((p) => p.name).join(', ')}).`,
-  };
-  fs.writeFileSync(
-    path.join(AGY_PLUGIN_DIR, 'plugin.json'),
-    `${JSON.stringify(pluginManifest, null, 2)}\n`,
-    'utf8'
-  );
+    const pluginManifest = {
+      name: AGY_PLUGIN_NAME,
+      displayName: 'Claude Plugin Pack',
+      version: '1.1.0',
+      description: `Skills and subagents synced from ${summary.syncedPlugins.length} portable Claude Code plugins (${summary.syncedPlugins.map((p) => p.name).join(', ')}).`,
+    };
+    fs.writeFileSync(
+      path.join(AGY_PLUGIN_DIR, 'plugin.json'),
+      `${JSON.stringify(pluginManifest, null, 2)}\n`,
+      'utf8'
+    );
+  }
+  if (syncCodex) {
+    pruneStaleDirs(CODEX_PACK_DIR, usedSkillNames);
+    pruneStaleDirs(path.join(CODEX_PACK_DIR, '_vendor'), usedPluginSlugs);
+  }
 
-  console.log(JSON.stringify(summary, null, 2));
+  console.log(JSON.stringify({ ...summary, targets: [...targets] }, null, 2));
 }
 
-syncAll();
+syncAll(parseSyncTargets(process.argv.slice(2)));

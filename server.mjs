@@ -10,10 +10,11 @@
  *   node server.mjs --client codex
  */
 
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { resolveAgy, resolveClaude, resolveCodex } from './resolve.mjs';
 import {
   getClaudeCachedUsage,
   getCodexCachedUsage,
@@ -78,97 +79,10 @@ function log(msg) {
   process.stderr.write(`[llm-mesh-mcp:${CONFIG.client}] ${msg}\n`);
 }
 
-// ---------------------------------------------------------------------------
-// Binary resolution (Windows-friendly, explicit env overrides first)
-// ---------------------------------------------------------------------------
-
 const HOME = os.homedir();
 
-function firstExisting(candidates) {
-  for (const p of candidates) {
-    if (p && fs.existsSync(p)) return p;
-  }
-  return null;
-}
-
-function resolveAgy() {
-  const winGetDir = path.join(
-    HOME,
-    'AppData',
-    'Local',
-    'Microsoft',
-    'WinGet',
-    'Packages',
-    'Google.AntigravityCLI_Microsoft.Winget.Source_8wekyb3d8bbwe',
-    'agy.exe'
-  );
-  const found = firstExisting([
-    process.env.AGY_BIN,
-    winGetDir,
-    path.join(HOME, '.local', 'bin', 'agy.exe'),
-  ]);
-  return { command: found || 'agy', prefixArgs: [] };
-}
-
-function resolveClaude() {
-  const found = firstExisting([
-    process.env.CLAUDE_BIN,
-    path.join(HOME, '.local', 'bin', 'claude.exe'),
-    path.join(HOME, '.claude', 'local', 'claude.exe'),
-  ]);
-  return { command: found || 'claude', prefixArgs: [] };
-}
-
-function resolveCodexFromPath() {
-  const cmd = process.platform === 'win32' ? 'where.exe' : 'which';
-  const res = spawnSync(cmd, ['codex'], { encoding: 'utf8', windowsHide: true });
-  if (res.status !== 0 || !res.stdout) return null;
-
-  const lines = res.stdout
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-
-  for (const hit of lines) {
-    // Check adjacent npm codex.js next to a .cmd/.ps1 shim (works for nvm/fnm/Volta prefixes)
-    const dir = path.dirname(hit);
-    const adjJs = path.join(dir, 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
-    if (fs.existsSync(adjJs)) {
-      return { command: process.execPath, prefixArgs: [adjJs] };
-    }
-    if (process.platform !== 'win32' || /\.exe$/i.test(hit)) {
-      return { command: hit, prefixArgs: [] };
-    }
-  }
-  return null;
-}
-
-function resolveCodex() {
-  // Explicit env overrides take top precedence
-  if (process.env.CODEX_JS && fs.existsSync(process.env.CODEX_JS)) {
-    return { command: process.execPath, prefixArgs: [process.env.CODEX_JS] };
-  }
-  if (process.env.CODEX_BIN && fs.existsSync(process.env.CODEX_BIN)) {
-    return { command: process.env.CODEX_BIN, prefixArgs: [] };
-  }
-
-  // Prefer running the npm codex.js entrypoint directly via node.exe to avoid
-  // cmd.exe / PowerShell quoting quirks on Windows.
-  const npmCodexJs = firstExisting([
-    path.join(HOME, 'AppData', 'Roaming', 'npm', 'node_modules', '@openai', 'codex', 'bin', 'codex.js'),
-  ]);
-  if (npmCodexJs) {
-    return { command: process.execPath, prefixArgs: [npmCodexJs] };
-  }
-
-  const fromPath = resolveCodexFromPath();
-  if (fromPath) return fromPath;
-
-  return { command: 'codex', prefixArgs: [] };
-}
-
 // ---------------------------------------------------------------------------
-// Child process runner with Windows tree-kill, EPIPE guard, and byte caps
+// Child process runner with Windows tree-kill, POSIX process-group kill, EPIPE guard, and byte caps
 // ---------------------------------------------------------------------------
 
 const activeRequests = new Map(); // requestId -> Set<ChildProcess>
@@ -177,7 +91,13 @@ function killProcessTree(child) {
   if (!child || child.exitCode !== null) return;
   const fallbackKill = () => {
     try {
-      if (child.exitCode === null) child.kill('SIGKILL');
+      if (child.exitCode === null) {
+        if (process.platform !== 'win32' && child.pid) {
+          process.kill(-child.pid, 'SIGKILL');
+        } else {
+          child.kill('SIGKILL');
+        }
+      }
     } catch {
       // ignore
     }
@@ -198,7 +118,11 @@ function killProcessTree(child) {
     }
   }
   try {
-    child.kill('SIGTERM');
+    if (process.platform !== 'win32' && child.pid) {
+      process.kill(-child.pid, 'SIGTERM');
+    } else {
+      child.kill('SIGTERM');
+    }
   } catch {
     // ignore
   }
@@ -276,6 +200,7 @@ function runSubprocess({ command, args, cwd, stdinText, env, timeoutMs, requestI
       cwd,
       env,
       shell: false,
+      detached: process.platform !== 'win32',
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });

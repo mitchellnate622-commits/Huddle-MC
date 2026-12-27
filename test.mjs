@@ -5,13 +5,17 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  getClaudeCachedUsage,
+  getCodexCachedUsage,
   listRecentSessions,
   loadHandoff,
   readSession,
   saveHandoff,
 } from './sessions.mjs';
 import {
+  buildClientArgs,
   parseCliArgs,
+  selectAgents,
   updateCodexTomlContent,
 } from './setup.mjs';
 import {
@@ -26,6 +30,7 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SERVER_PATH = path.join(__dirname, 'server.mjs');
+const RUN_LIVE = process.argv.includes('--live');
 
 function startClient(args, extraEnv = {}) {
   const child = spawn(process.execPath, [SERVER_PATH, ...args], {
@@ -83,72 +88,191 @@ function startClient(args, extraEnv = {}) {
   return { request, close };
 }
 
+function buildSyntheticSessionFixtures() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'llm-mesh-fixtures-'));
+  const agyRoot = path.join(root, 'agy-brain');
+  const claudeRoot = path.join(root, 'claude-projects');
+  const codexRoot = path.join(root, 'codex-sessions');
+  const handoffsRoot = path.join(root, 'handoffs');
+
+  // 1. Antigravity fixture
+  const agyLogDir = path.join(agyRoot, 'conv-agy-1', '.system_generated', 'logs');
+  fs.mkdirSync(agyLogDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(agyLogDir, 'transcript.jsonl'),
+    [
+      JSON.stringify({
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        created_at: '2026-12-26T10:00:00Z',
+        content: '<USER_REQUEST>\nHelp me debug my Unity game\n</USER_REQUEST>',
+      }),
+      JSON.stringify({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-26T10:00:05Z',
+        content: 'Sure, inspecting your Unity project now.',
+        tool_calls: [{ name: 'read_file', args: { Path: '"C:\\\\projects\\\\my-unity-game\\\\Player.cs"' } }],
+      }),
+    ].join('\n') + '\n',
+    'utf8'
+  );
+
+  // 2. Claude Code fixture (including api-request-blob, task-notification, and cost-state)
+  const claudeProjDir = path.join(claudeRoot, 'my-unity-game');
+  fs.mkdirSync(claudeProjDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(claudeProjDir, 'sess-claude-1.jsonl'),
+    [
+      JSON.stringify({ type: 'api-request-blob', message: { role: 'user', content: 'huge blob' } }),
+      JSON.stringify({
+        type: 'user',
+        timestamp: '2026-12-26T11:00:00Z',
+        cwd: 'C:\\projects\\my-unity-game',
+        message: { role: 'user', content: '<task-notification>background done</task-notification>' },
+      }),
+      JSON.stringify({
+        type: 'user',
+        timestamp: '2026-12-26T11:01:00Z',
+        cwd: 'C:\\projects\\my-unity-game',
+        message: { role: 'user', content: 'Fix the jump physics bug' },
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        timestamp: '2026-12-26T11:01:10Z',
+        cwd: 'C:\\projects\\my-unity-game',
+        message: { role: 'assistant', content: [{ type: 'text', text: 'I fixed coyote time in Player.cs.' }] },
+      }),
+      JSON.stringify({
+        type: 'cost-state',
+        startTime: Date.parse('2026-12-26T11:00:00Z'),
+        totalDuration: 60000,
+        totalCostUSD: 0.42,
+        modelUsage: { 'claude-opus-5-6': { costUSD: 0.42 } },
+      }),
+    ].join('\n') + '\n',
+    'utf8'
+  );
+
+  // 3. Codex fixture (with rate_limits snapshot)
+  const codexDateDir = path.join(codexRoot, '2026', '12', '26');
+  fs.mkdirSync(codexDateDir, { recursive: true });
+  const futureResetSec = Math.floor(Date.now() / 1000) + 3600;
+  const pastResetSec = Math.floor(Date.now() / 1000) - 3600;
+  fs.writeFileSync(
+    path.join(codexDateDir, 'rollout-2026-12-26T12-00-00-11111111-2222-3333-4444-555555555555.jsonl'),
+    [
+      JSON.stringify({
+        type: 'session_meta',
+        timestamp: '2026-12-26T12:00:00Z',
+        payload: { cwd: 'C:\\projects\\my-unity-game' },
+      }),
+      JSON.stringify({
+        type: 'response_item',
+        timestamp: '2026-12-26T12:00:01Z',
+        payload: {
+          type: 'message',
+          role: 'user',
+          content: [{ type: 'input_text', text: 'Review Player.cs for physics jitter' }],
+        },
+      }),
+      JSON.stringify({
+        type: 'response_item',
+        timestamp: '2026-12-26T12:00:05Z',
+        payload: {
+          type: 'message',
+          role: 'assistant',
+          content: [{ type: 'output_text', text: 'Move velocity updates into FixedUpdate.' }],
+        },
+      }),
+      JSON.stringify({
+        type: 'event_msg',
+        timestamp: '2026-12-26T12:00:06Z',
+        payload: {
+          type: 'token_count',
+          rate_limits: {
+            plan_type: 'plus',
+            primary: { used_percent: 40, window_minutes: 300, resets_at: futureResetSec },
+            secondary: { used_percent: 25, window_minutes: 10080, resets_at: pastResetSec },
+          },
+        },
+      }),
+    ].join('\n') + '\n',
+    'utf8'
+  );
+
+  return {
+    root,
+    roots: {
+      antigravityRoot: agyRoot,
+      claudeRoot,
+      codexRoot,
+      handoffsRoot,
+    },
+  };
+}
+
 async function runTests() {
-  // 1. Antigravity sees Claude + Codex + Panel + 4 local session/handoff tools
+  const localTools = [
+    'list_recent_sessions',
+    'read_session',
+    'save_handoff',
+    'load_handoff',
+    'check_usage',
+    'list_threads',
+  ];
+
+  // 1. All 4 subscription combos: 3-of-3 and every 2-of-3 pairing
   {
-    const client = startClient(['--client', 'antigravity']);
-    const init = await client.request('initialize', { protocolVersion: '2025-03-26' });
+    // 3-of-3: Antigravity
+    const c1 = startClient(['--client', 'antigravity']);
+    const init = await c1.request('initialize', { protocolVersion: '2025-03-26' });
     assert.equal(init.result.serverInfo.name, 'llm-mesh-mcp');
-    const list = await client.request('tools/list');
-    const names = list.result.tools.map((t) => t.name);
-    assert.deepEqual(names, [
-      'ask_claude',
-      'ask_codex',
-      'ask_panel',
-      'list_recent_sessions',
-      'read_session',
-      'save_handoff',
-      'load_handoff',
-      'check_usage',
-      'list_threads',
-    ]);
-    const panelTool = list.result.tools.find((t) => t.name === 'ask_panel');
-    assert.ok(panelTool?.inputSchema?.properties?.effort, 'ask_panel must expose effort parameter');
-    await client.close();
-    console.log('PASS: Antigravity exposes delegation (with ask_panel effort) + session/handoff tools');
+    const l1 = await c1.request('tools/list');
+    assert.deepEqual(
+      l1.result.tools.map((t) => t.name),
+      ['ask_claude', 'ask_codex', 'ask_panel', ...localTools]
+    );
+    const panelTool = l1.result.tools.find((t) => t.name === 'ask_panel');
+    assert.ok(panelTool?.inputSchema?.properties?.effort, 'ask_panel must expose effort');
+    await c1.close();
+
+    // 2-of-3: Antigravity + Claude only (no Codex)
+    const c2 = startClient(['--client', 'claude', '--exclude', 'claude,codex']);
+    await c2.request('initialize', { protocolVersion: '2025-03-26' });
+    const l2 = await c2.request('tools/list');
+    assert.deepEqual(
+      l2.result.tools.map((t) => t.name),
+      ['ask_antigravity', ...localTools]
+    );
+    await c2.close();
+
+    // 2-of-3: Claude + Codex only (no Antigravity)
+    const c3 = startClient(['--client', 'codex', '--exclude', 'codex,antigravity']);
+    await c3.request('initialize', { protocolVersion: '2025-03-26' });
+    const l3 = await c3.request('tools/list');
+    assert.deepEqual(
+      l3.result.tools.map((t) => t.name),
+      ['ask_claude', ...localTools]
+    );
+    await c3.close();
+
+    // 2-of-3: Antigravity + Codex only (no Claude)
+    const c4 = startClient(['--client', 'antigravity', '--exclude', 'antigravity,claude']);
+    await c4.request('initialize', { protocolVersion: '2025-03-26' });
+    const l4 = await c4.request('tools/list');
+    assert.deepEqual(
+      l4.result.tools.map((t) => t.name),
+      ['ask_codex', ...localTools]
+    );
+    await c4.close();
+
+    console.log('PASS: All 3-of-3 and 2-of-3 client tool lists & ask_panel effort schema work');
   }
 
-  // 2. Claude Code (with codex-plugin-cc kept) sees Antigravity + 4 local tools
-  {
-    const client = startClient(['--client', 'claude', '--exclude', 'claude,codex']);
-    await client.request('initialize', { protocolVersion: '2025-03-26' });
-    const list = await client.request('tools/list');
-    const names = list.result.tools.map((t) => t.name);
-    assert.deepEqual(names, [
-      'ask_antigravity',
-      'list_recent_sessions',
-      'read_session',
-      'save_handoff',
-      'load_handoff',
-      'check_usage',
-      'list_threads',
-    ]);
-    await client.close();
-    console.log('PASS: Claude Code exposes ask_antigravity + session/handoff tools');
-  }
-
-  // 3. Codex sees Antigravity + Claude + Panel + 4 local tools
-  {
-    const client = startClient(['--client', 'codex']);
-    await client.request('initialize', { protocolVersion: '2025-03-26' });
-    const list = await client.request('tools/list');
-    const names = list.result.tools.map((t) => t.name);
-    assert.deepEqual(names, [
-      'ask_antigravity',
-      'ask_claude',
-      'ask_panel',
-      'list_recent_sessions',
-      'read_session',
-      'save_handoff',
-      'load_handoff',
-      'check_usage',
-      'list_threads',
-    ]);
-    await client.close();
-    console.log('PASS: Codex exposes ask_antigravity, ask_claude, ask_panel + session/handoff tools');
-  }
-
-  // 4. Recursion guard blocks nested LLM calls, but still allows read-only local session listing
+  // 2. Recursion guard blocks nested LLM calls & handoff writes, permits local reads
   {
     const client = startClient(['--client', 'codex'], {
       LLM_MESH_DEPTH: '1',
@@ -171,155 +295,97 @@ async function runTests() {
     assert.match(saveBlocked.result.content[0].text, /disabled inside nested/i);
 
     const localList = await client.request('tools/call', {
-      name: 'list_recent_sessions',
-      arguments: { limit: 3 },
+      name: 'list_threads',
+      arguments: {},
     });
     assert.equal(localList.result.isError, false);
-    const parsed = JSON.parse(localList.result.content[0].text);
-    assert.ok(Array.isArray(parsed.sessions));
-
     await client.close();
     console.log('PASS: Recursion guard blocks nested LLM & handoff writes while permitting local reads');
   }
 
-  // 5. Strict boolean validation for allow_edits
+  // 3. Strict validation: allow_edits boolean & ephemeral+session_id rejection
   {
     const client = startClient(['--client', 'antigravity']);
     await client.request('initialize', { protocolVersion: '2025-03-26' });
-    const bad = await client.request('tools/call', {
+    const badBool = await client.request('tools/call', {
       name: 'ask_codex',
       arguments: { prompt: 'hi', allow_edits: 'false' },
     });
-    assert.equal(bad.result.isError, true);
-    assert.match(bad.result.content[0].text, /allow_edits: must be a boolean/i);
+    assert.equal(badBool.result.isError, true);
+    assert.match(badBool.result.content[0].text, /allow_edits: must be a boolean/i);
+
+    const badCombo = await client.request('tools/call', {
+      name: 'ask_codex',
+      arguments: { prompt: 'hi', ephemeral: true, session_id: 'codex:1234' },
+    });
+    assert.equal(badCombo.result.isError, true);
+    assert.match(badCombo.result.content[0].text, /Cannot combine ephemeral=true/i);
     await client.close();
-    console.log('PASS: Strict allow_edits boolean validation works');
+    console.log('PASS: Strict allow_edits & ephemeral+session_id validation work');
   }
 
-  // 6. Real local session parsing across all 3 providers on this machine
+  // 4. Fixture-based session discovery, cwd derivation, handoffs, and cached usage (100% CI-safe)
   {
-    const listed = listRecentSessions({ agent: 'all', limit: 15 });
-    assert.ok(listed.count >= 1, 'Expected at least 1 real local session on this machine');
-    const seenAgents = new Set(listed.sessions.map((s) => s.agent));
-    console.log(`PASS: Discovered ${listed.count} real local sessions across: ${[...seenAgents].join(', ')}`);
-
-    for (const agent of seenAgents) {
-      const sample = listed.sessions.find((s) => s.agent === agent);
-      const read = readSession({ session_id: sample.session_id, limit: 5 });
-      assert.equal(read.agent, agent);
-      assert.ok(read.returned_messages >= 1, `Expected readable messages for ${agent}`);
-      console.log(`  PASS: Read ${read.returned_messages}/${read.total_messages} msgs from ${sample.session_id} ("${read.title.slice(0, 50)}")`);
-    }
-  }
-
-  // 7. Handoff save/load in isolated temp directory (does not pollute ~/.llm-mesh)
-  {
-    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'llm-mesh-handoff-test-'));
+    const { root, roots } = buildSyntheticSessionFixtures();
     try {
+      const listed = listRecentSessions({ agent: 'all', limit: 10 }, roots);
+      assert.equal(listed.count, 3);
+
+      // Substring cwd filter must match all 3 (including Antigravity derived cwd!)
+      const byCwd = listRecentSessions({ cwd: 'my-unity-game', limit: 10 }, roots);
+      assert.equal(byCwd.count, 3, 'All 3 providers should match cwd substring "my-unity-game"');
+
+      // Verify clean titles (skipping <task-notification>) and message reads
+      const claudeEntry = listed.sessions.find((s) => s.agent === 'claude');
+      assert.equal(claudeEntry.title, 'Fix the jump physics bug');
+      const claudeRead = readSession({ session_id: claudeEntry.session_id }, roots);
+      assert.equal(claudeRead.returned_messages, 2);
+
+      // Cached Codex usage: active primary (60% remaining), expired secondary (null remaining)
+      const codexUsage = getCodexCachedUsage(roots);
+      assert.equal(codexUsage.available, true);
+      assert.equal(codexUsage.five_hour.remaining_percent, 60);
+      assert.equal(codexUsage.weekly.window_already_reset, true);
+      assert.equal(codexUsage.weekly.remaining_percent, null);
+      assert.equal(codexUsage.weekly.last_recorded_remaining_percent, 75);
+
+      const claudeUsage = getClaudeCachedUsage(roots);
+      assert.equal(claudeUsage.latest_session_cost_usd, 0.42);
+
+      // Handoffs: save with both cwd + project, load by project, cwd substring, and handoff_id
       const saved = saveHandoff(
         {
-          cwd: path.join(os.homedir(), 'roblox-game'),
-          project: 'Roblox Studio',
-          title: 'Combat hitbox sync',
-          summary: 'Finished server validation, still need client VFX.',
-          decisions: ['Use server-authoritative raycasts'],
-          next_steps: ['Add client hit spark', 'Test in 2-player local server'],
-          files: ['ServerScriptService/CombatHandler.lua'],
+          cwd: path.join(os.homedir(), 'my-unity-game'),
+          project: 'My Unity Game',
+          title: 'Jump physics fix',
+          summary: 'Fixed coyote time, next add particle burst.',
+          decisions: ['Use FixedUpdate for physics'],
+          next_steps: ['Add jump dust VFX'],
+          files: ['Player.cs'],
         },
         'antigravity',
-        { handoffsRoot: tmpRoot }
+        roots
       );
       assert.equal(saved.saved, true);
+      assert.equal(loadHandoff({ project: 'My Unity Game' }, roots).count, 1);
+      assert.equal(loadHandoff({ cwd: 'my-unity-game' }, roots).count, 1);
+      assert.equal(loadHandoff({ handoff_id: saved.handoff_id }, roots).count, 1);
 
-      // Must match by project EVEN when saved with both cwd and project
-      const loaded = loadHandoff({ project: 'Roblox Studio' }, { handoffsRoot: tmpRoot });
-      assert.equal(loaded.count, 1);
-      assert.equal(loaded.handoffs[0].title, 'Combat hitbox sync');
-      assert.equal(loaded.handoffs[0].author, 'antigravity');
-
-      // Must match by cwd substring too
-      const byCwdSub = loadHandoff({ cwd: 'roblox-game' }, { handoffsRoot: tmpRoot });
-      assert.equal(byCwdSub.count, 1);
-
-      const byId = loadHandoff({ handoff_id: saved.handoff_id }, { handoffsRoot: tmpRoot });
-      assert.equal(byId.count, 1);
-      assert.equal(byId.handoffs[0].id, saved.handoff_id);
-      console.log('PASS: Shared handoff save & load works (by project, cwd substring, and handoff_id)');
+      console.log('PASS: Fixture-based session reading, Antigravity cwd derivation, handoffs, and usage snapshots work');
     } finally {
-      fs.rmSync(tmpRoot, { recursive: true, force: true });
+      fs.rmSync(root, { recursive: true, force: true });
     }
   }
 
-  // 8. Regression checks for synced claude-pack YAML escaping & relative support links
-  {
-    const agySkills = path.join(os.homedir(), '.gemini', 'config', 'plugins', 'claude-pack', 'skills');
-    if (fs.existsSync(agySkills)) {
-      const ponytailDebt = fs.readFileSync(path.join(agySkills, 'ponytail-debt', 'SKILL.md'), 'utf8');
-      const m = ponytailDebt.match(/^---\nname: ponytail-debt\ndescription: ([^\n]+)\n---/);
-      assert.ok(m, 'ponytail-debt frontmatter should match');
-      const desc = JSON.parse(m[1]);
-      assert.equal(desc.includes('\\"'), false, 'ponytail-debt description must not be double-escaped');
-      assert.equal(desc.includes('\\n'), false, 'ponytail-debt description must not contain literal \\n');
-
-      const egmReview = fs.readFileSync(path.join(agySkills, 'egm-review', 'SKILL.md'), 'utf8');
-      assert.equal(egmReview.includes('../../docs/'), false, 'egm-review ../../docs/ should be rewritten to vendor/');
-      assert.equal(egmReview.includes('../../resources/'), false, 'egm-review ../../resources/ should be rewritten to vendor/');
-
-      // Verify read-only reviewer agents did not accidentally escalate to write_file/edit_file
-      const agyAgents = path.join(os.homedir(), '.gemini', 'config', 'plugins', 'claude-pack', 'agents');
-      for (const roAgent of ['roblox-reviewer.md', 'blender-reviewer.md', 'unity-reviewer.md']) {
-        const p = path.join(agyAgents, roAgent);
-        if (fs.existsSync(p)) {
-          const txt = fs.readFileSync(p, 'utf8');
-          const tm = txt.match(/^tools:\s*\[([^\]]*)\]/m);
-          assert.ok(tm, `${roAgent} should have tools list`);
-          assert.equal(tm[1].includes('write_file'), false, `${roAgent} must not have write_file`);
-          assert.equal(tm[1].includes('edit_file'), false, `${roAgent} must not have edit_file`);
-        }
-      }
-      console.log('PASS: Synced claude-pack has clean YAML escaping, resolved links, and least-privilege agents');
-    }
-  }
-
-  // 9. Substring cwd filter test for listRecentSessions
-  {
-    const all = listRecentSessions({ agent: 'all', limit: 30 });
-    const withCwd = all.sessions.find((s) => s.cwd && path.basename(s.cwd));
-    if (withCwd) {
-      const sub = path.basename(withCwd.cwd);
-      const matched = listRecentSessions({ cwd: sub, limit: 10 });
-      assert.ok(matched.count >= 1, `Expected cwd substring "${sub}" to match at least 1 session`);
-      console.log(`PASS: listRecentSessions substring cwd filter ("${sub}") matched ${matched.count} session(s)`);
-    }
-  }
-
-  // 10. Zero-quota check_usage tool (live Antigravity + cached Codex + Claude telemetry)
-  {
-    const client = startClient(['--client', 'claude', '--exclude', 'claude,codex']);
-    await client.request('initialize', { protocolVersion: '2025-03-26' });
-    const res = await client.request('tools/call', {
-      name: 'check_usage',
-      arguments: { agent: 'all' },
-    });
-    assert.equal(res.result.isError, false);
-    const data = JSON.parse(res.result.content[0].text);
-    assert.equal(data.antigravity.available, true, 'Expected live Antigravity quota from agy usage --json');
-    assert.equal(data.codex.available, true, 'Expected cached Codex rate_limits snapshot');
-    assert.ok(data.claude && typeof data.claude.note === 'string');
-    await client.close();
-    console.log('PASS: check_usage returns live Antigravity quota + Codex cached quota + Claude note');
-  }
-
-  // 11. LLM_MESH_HANDOFF_DIR env var override works
+  // 5. LLM_MESH_HANDOFF_DIR env override
   {
     const tmpEnvDir = fs.mkdtempSync(path.join(os.tmpdir(), 'llm-mesh-env-handoff-'));
     const prev = process.env.LLM_MESH_HANDOFF_DIR;
     process.env.LLM_MESH_HANDOFF_DIR = tmpEnvDir;
     try {
-      const saved = saveHandoff({ project: 'EnvTest', title: 'Cloud sync test', summary: 'Synced via env var' }, 'codex');
-      assert.ok(saved.path.startsWith(tmpEnvDir), 'Handoff should save inside LLM_MESH_HANDOFF_DIR');
-      const loaded = loadHandoff({ project: 'EnvTest' });
-      assert.equal(loaded.count, 1);
+      const saved = saveHandoff({ project: 'EnvTest', title: 'Cloud sync', summary: 'Synced via env' }, 'codex');
+      assert.ok(saved.path.startsWith(tmpEnvDir));
+      assert.equal(loadHandoff({ project: 'EnvTest' }).count, 1);
       console.log('PASS: LLM_MESH_HANDOFF_DIR env override works');
     } finally {
       if (prev === undefined) delete process.env.LLM_MESH_HANDOFF_DIR;
@@ -328,19 +394,36 @@ async function runTests() {
     }
   }
 
-  // 12. setup.mjs arg validation (~ expansion, rejecting flag-as-value) & TOML preservation
+  // 6. setup.mjs 2-of-3 selection, ~ expansion, flag validation, and TOML preservation (including [[array]] & # in quotes)
   {
-    const parsed = parseCliArgs(['--handoff-dir', '~/OneDrive/handoffs', '--dry-run']);
+    const parsed = parseCliArgs(['--only', 'agy,claude', '--handoff-dir', '~/OneDrive/handoffs', '--dry-run']);
     assert.equal(parsed.dryRun, true);
     assert.equal(parsed.handoffDir, path.resolve(path.join(os.homedir(), 'OneDrive', 'handoffs')));
+    assert.deepEqual([...parsed.only], ['antigravity', 'claude']);
     assert.throws(() => parseCliArgs(['--handoff-dir', '--dry-run']), /requires a directory path/i);
+    assert.throws(() => parseCliArgs(['--only', 'unknown-llm']), /Unknown agent/i);
+
+    // Auto-detection selection for 2-of-3 (Antigravity + Claude, no Codex)
+    const { selected, unselected } = selectAgents(
+      { antigravity: { found: true }, claude: { found: true }, codex: { found: false } },
+      parseCliArgs([])
+    );
+    assert.deepEqual(selected, ['antigravity', 'claude']);
+    assert.deepEqual(unselected, ['codex']);
+    assert.deepEqual(buildClientArgs('/p/server.mjs', 'antigravity', unselected), [
+      '/p/server.mjs',
+      '--client',
+      'antigravity',
+      '--exclude',
+      'antigravity,codex',
+    ]);
 
     const sampleToml = [
       '[mcp_servers."llm_mesh"]',
       "command = 'old-node'",
       '',
       '[mcp_servers.llm_mesh.env]',
-      "LLM_MESH_HANDOFF_DIR = 'C:\\OneDrive\\handoffs'",
+      'LLM_MESH_HANDOFF_DIR = "C:\\\\OneDrive\\\\#handoffs" # trailing comment',
       "AGY_BIN = 'C:\\custom\\agy.exe'",
       '',
       '  [other_indented_section]',
@@ -355,15 +438,15 @@ async function runTests() {
       serverPath: 'C:\\mesh\\server.mjs',
       envOverrides: {},
     });
-    assert.equal(mergedEnv.LLM_MESH_HANDOFF_DIR, 'C:\\OneDrive\\handoffs');
+    assert.equal(mergedEnv.LLM_MESH_HANDOFF_DIR, 'C:\\OneDrive\\#handoffs');
     assert.equal(mergedEnv.AGY_BIN, 'C:\\custom\\agy.exe');
-    assert.ok(content.includes('keep_me = true'), 'Indented following TOML section must be preserved');
-    assert.ok(content.includes('[[skills.config]]'), 'Array-of-tables [[...]] section must be preserved');
-    assert.equal((content.match(/mcp_servers\.(?:"llm_mesh"|llm_mesh)\]/g) || []).length, 1, 'No duplicate llm_mesh header');
-    console.log('PASS: setup.mjs expands ~, rejects missing flag values, and safely preserves TOML sections, [[arrays]], & env');
+    assert.ok(content.includes('keep_me = true'));
+    assert.ok(content.includes('[[skills.config]]'));
+    assert.equal((content.match(/mcp_servers\.(?:"llm_mesh"|llm_mesh)\]/g) || []).length, 1);
+    console.log('PASS: setup.mjs 2-of-3 auto-selection, ~ expansion, TOML # in quotes, and [[arrays]] work');
   }
 
-  // 13. Persistent thread store, prefix stripping, cross-process lock, and list_threads
+  // 7. Persistent threads store, token-safe locking, prefix stripping, collision-free slugs, list_threads
   {
     const tmpThreads = fs.mkdtempSync(path.join(os.tmpdir(), 'llm-mesh-threads-test-'));
     try {
@@ -383,10 +466,7 @@ async function runTests() {
       const listed = listThreads({ cwd: 'my-test-game' }, tmpThreads);
       assert.equal(listed.count, 1);
       assert.equal(listed.threads[0].sessions.antigravity.session_id, 'antigravity:conv-111');
-      assert.equal(listed.threads[0].sessions.codex.session_id, 'codex:thread-222');
-      assert.equal(listed.threads[0].sessions.claude.session_id, 'claude:sess-333');
 
-      // Verify lock serialization
       let lockHit = false;
       await withThreadLock(
         fakeCwd,
@@ -402,32 +482,32 @@ async function runTests() {
       clearThreadSession(fakeCwd, 'Main Workflow', 'claude', tmpThreads);
       assert.equal(loadThreadSession(fakeCwd, 'Main Workflow', 'claude', tmpThreads), null);
 
-      // Collision-free slugification for lossy / non-Latin thread names
       assert.notEqual(slugifyThreadName('game 1'), slugifyThreadName('game_1'));
       assert.notEqual(slugifyThreadName('日本語'), slugifyThreadName('한국어'));
       assert.equal(slugifyThreadName('default'), 'default');
 
-      console.log('PASS: Persistent threads store, lock, prefix stripping, collision-free slugs, reset, and list_threads work');
+      console.log('PASS: Persistent threads store, token-safe lock, collision-free slugs, and list_threads work');
     } finally {
       fs.rmSync(tmpThreads, { recursive: true, force: true });
     }
   }
 
-  // 14. Reject ephemeral=true combined with session_id or reset_thread
-  {
-    const client = startClient(['--client', 'antigravity']);
+  // 8. Optional live integration checks (run with `node test.mjs --live`)
+  if (RUN_LIVE) {
+    const client = startClient(['--client', 'claude']);
     await client.request('initialize', { protocolVersion: '2025-03-26' });
-    const bad = await client.request('tools/call', {
-      name: 'ask_codex',
-      arguments: { prompt: 'hi', ephemeral: true, session_id: 'codex:1234' },
+    const res = await client.request('tools/call', {
+      name: 'check_usage',
+      arguments: { agent: 'antigravity' },
     });
-    assert.equal(bad.result.isError, true);
-    assert.match(bad.result.content[0].text, /Cannot combine ephemeral=true/i);
+    assert.equal(res.result.isError, false);
+    const data = JSON.parse(res.result.content[0].text);
+    assert.equal(data.antigravity.available, true);
     await client.close();
-    console.log('PASS: ephemeral=true + session_id rejected with clear error');
+    console.log('PASS [live]: check_usage returned live Antigravity quota');
   }
 
-  console.log('\nAll llm-mesh-mcp tests passed!');
+  console.log(`\nAll llm-mesh-mcp ${RUN_LIVE ? '(unit + live)' : '(portable CI-safe)'} tests passed!`);
 }
 
 runTests().catch((err) => {

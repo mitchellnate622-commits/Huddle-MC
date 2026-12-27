@@ -14,6 +14,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { getClaudeConfigDir, getCodexHome } from './resolve.mjs';
 
 const HOME = os.homedir();
 const MAX_MESSAGE_CHARS = 4000;
@@ -26,8 +27,8 @@ function getRoots(overrides = {}) {
       : null;
   return {
     antigravity: overrides.antigravityRoot || path.join(HOME, '.gemini', 'antigravity', 'brain'),
-    claude: overrides.claudeRoot || path.join(HOME, '.claude', 'projects'),
-    codex: overrides.codexRoot || path.join(HOME, '.codex', 'sessions'),
+    claude: overrides.claudeRoot || path.join(getClaudeConfigDir(), 'projects'),
+    codex: overrides.codexRoot || path.join(getCodexHome(), 'sessions'),
     handoffs: overrides.handoffsRoot || envHandoffDir || path.join(HOME, '.llm-mesh', 'handoffs'),
   };
 }

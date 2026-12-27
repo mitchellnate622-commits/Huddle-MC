@@ -1,18 +1,15 @@
 #!/usr/bin/env node
 /**
- * setup.mjs — Portable 1-command installer for llm-mesh-mcp on any Windows/Mac/Linux PC.
+ * setup.mjs — Portable 1-command installer for llm-mesh-mcp (Windows / macOS / Linux).
  *
- * Registers `llm-mesh` in:
- *   - Antigravity: ~/.gemini/config/mcp_config.json
- *   - Claude Code: ~/.claude.json
- *   - Codex:       ~/.codex/config.toml
- *
- * Preserves existing MCP servers and existing `llm-mesh` env overrides (such as
- * LLM_MESH_HANDOFF_DIR or *_BIN) when re-run without flags.
+ * Automatically detects which CLIs are installed (Antigravity `agy`, Claude Code `claude`,
+ * and OpenAI Codex `codex`) and configures ANY 2-of-3 or 3-of-3 combination!
  *
  * Optional flags:
+ *   --only <list>         Configure only these agents (e.g. antigravity,claude)
+ *   --exclude <list>      Exclude specific agents (e.g. codex)
  *   --handoff-dir <path>  Set/update LLM_MESH_HANDOFF_DIR (supports ~ expansion)
- *   --skip-plugins        Skip running sync-claude-plugins.mjs
+ *   --sync-plugins        Also sync portable Claude Code plugins into selected apps
  *   --dry-run             Preview changes without writing any files
  */
 
@@ -21,12 +18,25 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { getClaudeJsonPath, getCodexHome, resolveAgentCli } from './resolve.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HOME = os.homedir();
 const NODE_BIN = process.execPath;
 const SERVER_PATH = path.join(__dirname, 'server.mjs');
 const SYNC_SCRIPT = path.join(__dirname, 'sync-claude-plugins.mjs');
+
+export const ALL_AGENTS = ['antigravity', 'claude', 'codex'];
+
+export function normalizeAgentName(raw) {
+  const clean = String(raw || '').trim().toLowerCase();
+  if (clean === 'agy' || clean === 'gemini' || clean === 'antigravity') return 'antigravity';
+  if (clean === 'claude' || clean === 'claude-code') return 'claude';
+  if (clean === 'codex' || clean === 'gpt' || clean === 'openai') return 'codex';
+  throw new Error(
+    `Unknown agent "${raw}". Valid names: antigravity (or agy), claude, codex.`
+  );
+}
 
 export function expandHomePath(rawPath) {
   const trimmed = String(rawPath || '').trim();
@@ -37,10 +47,27 @@ export function expandHomePath(rawPath) {
   return trimmed;
 }
 
+function parseAgentList(rawList, flagName) {
+  if (!rawList || rawList.startsWith('--')) {
+    throw new Error(`${flagName} requires a comma-separated agent list (e.g. antigravity,claude).`);
+  }
+  const set = new Set();
+  for (const part of rawList.split(',')) {
+    if (!part.trim()) continue;
+    set.add(normalizeAgentName(part));
+  }
+  if (set.size === 0) {
+    throw new Error(`${flagName} requires at least one agent name.`);
+  }
+  return set;
+}
+
 export function parseCliArgs(argv) {
   const opts = {
     handoffDir: null,
-    skipPlugins: false,
+    only: null,
+    exclude: new Set(),
+    syncPlugins: false,
     dryRun: false,
   };
   for (let i = 0; i < argv.length; i++) {
@@ -58,8 +85,20 @@ export function parseCliArgs(argv) {
         throw new Error('--handoff-dir requires a directory path argument.');
       }
       opts.handoffDir = path.resolve(expandHomePath(val));
+    } else if (a === '--only') {
+      opts.only = parseAgentList(argv[i + 1], '--only');
+      i++;
+    } else if (a.startsWith('--only=')) {
+      opts.only = parseAgentList(a.slice('--only='.length), '--only');
+    } else if (a === '--exclude') {
+      for (const ag of parseAgentList(argv[i + 1], '--exclude')) opts.exclude.add(ag);
+      i++;
+    } else if (a.startsWith('--exclude=')) {
+      for (const ag of parseAgentList(a.slice('--exclude='.length), '--exclude')) opts.exclude.add(ag);
+    } else if (a === '--sync-plugins') {
+      opts.syncPlugins = true;
     } else if (a === '--skip-plugins') {
-      opts.skipPlugins = true;
+      opts.syncPlugins = false;
     } else if (a === '--dry-run') {
       opts.dryRun = true;
     } else {
@@ -69,6 +108,25 @@ export function parseCliArgs(argv) {
   return opts;
 }
 
+export function selectAgents(detectedMap, opts) {
+  const base = opts.only
+    ? ALL_AGENTS.filter((a) => opts.only.has(a))
+    : ALL_AGENTS.filter((a) => detectedMap[a]?.found);
+
+  const selected = base.filter((a) => !opts.exclude.has(a));
+  const unselected = ALL_AGENTS.filter((a) => !selected.includes(a));
+  return { selected, unselected };
+}
+
+export function buildClientArgs(serverPath, clientName, unselectedAgents) {
+  const excluded = new Set([clientName, ...unselectedAgents]);
+  const othersExcluded = ALL_AGENTS.filter((a) => a !== clientName && excluded.has(a));
+  if (othersExcluded.length === 0) {
+    return [serverPath, '--client', clientName];
+  }
+  return [serverPath, '--client', clientName, '--exclude', [clientName, ...othersExcluded].join(',')];
+}
+
 function readJsonSafe(filePath, fallback = {}) {
   if (!fs.existsSync(filePath)) return fallback;
   const raw = fs.readFileSync(filePath, 'utf8').trim();
@@ -76,15 +134,36 @@ function readJsonSafe(filePath, fallback = {}) {
   return JSON.parse(raw);
 }
 
-function writeJsonAtomic(filePath, obj, dryRun) {
+/**
+ * Atomic write that preserves existing file permissions (e.g. 0600) and follows
+ * symlinks so symlinked dotfiles are updated in place instead of replaced.
+ */
+function writeFileSafeAtomic(filePath, content, dryRun) {
   if (dryRun) {
-    console.log(`[dry-run] Would write JSON: ${filePath}`);
+    console.log(`[dry-run] Would write: ${filePath}`);
     return;
   }
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.tmp-${process.pid}`;
-  fs.writeFileSync(tmp, `${JSON.stringify(obj, null, 2)}\n`, 'utf8');
-  fs.renameSync(tmp, filePath);
+  let targetPath = filePath;
+  let existingMode = null;
+  if (fs.existsSync(filePath)) {
+    try {
+      targetPath = fs.realpathSync(filePath);
+      existingMode = fs.statSync(targetPath).mode;
+    } catch {
+      targetPath = filePath;
+    }
+  }
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+  const tmp = `${targetPath}.tmp-${process.pid}-${Math.random().toString(16).slice(2, 6)}`;
+  fs.writeFileSync(tmp, content, existingMode !== null ? { encoding: 'utf8', mode: existingMode } : 'utf8');
+  if (existingMode !== null && process.platform !== 'win32') {
+    try {
+      fs.chmodSync(tmp, existingMode);
+    } catch {
+      // ignore chmod errors on filesystems without POSIX modes
+    }
+  }
+  fs.renameSync(tmp, targetPath);
 }
 
 function tomlLiteral(str) {
@@ -92,8 +171,31 @@ function tomlLiteral(str) {
   return JSON.stringify(str);
 }
 
+function stripInlineTomlComment(val) {
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  for (let i = 0; i < val.length; i++) {
+    const ch = val[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (inDouble && ch === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (!inDouble && ch === "'") inSingle = !inSingle;
+    else if (!inSingle && ch === '"') inDouble = !inDouble;
+    else if (!inSingle && !inDouble && ch === '#') {
+      return val.slice(0, i).trim();
+    }
+  }
+  return val.trim();
+}
+
 function parseTomlStringValue(rawVal) {
-  const v = rawVal.trim();
+  const v = stripInlineTomlComment(rawVal);
   if (v.startsWith("'") && v.endsWith("'")) return v.slice(1, -1);
   if (v.startsWith('"') && v.endsWith('"')) {
     try {
@@ -109,19 +211,20 @@ function normalizeTomlHeader(trimmedLine) {
   // Match both standard [table] and [[array.of.tables]] TOML headers
   const m = trimmedLine.match(/^\[\[?([^\[\]]+)\]\]?\s*(?:#.*)?$/);
   if (!m) return null;
-  // Normalize quoted segments like [mcp_servers."llm_mesh"] -> mcp_servers.llm_mesh
   return m[1]
     .split('.')
     .map((seg) => seg.trim().replace(/^["']|["']$/g, ''))
     .join('.');
 }
 
-export function updateCodexTomlContent(existingContent, { nodeBin, serverPath, envOverrides = {} }) {
+export function updateCodexTomlContent(
+  existingContent,
+  { nodeBin, serverPath, clientArgs = null, envOverrides = {} }
+) {
   const lines = existingContent ? existingContent.split(/\r?\n/) : [];
   const keptLines = [];
   const preservedEnv = {};
 
-  let currentSection = null;
   let skippingSection = false;
   let inMeshEnvSection = false;
 
@@ -129,7 +232,6 @@ export function updateCodexTomlContent(existingContent, { nodeBin, serverPath, e
     const trimmed = line.trim();
     const header = normalizeTomlHeader(trimmed);
     if (header !== null) {
-      currentSection = header;
       inMeshEnvSection = header === 'mcp_servers.llm_mesh.env';
       skippingSection = header === 'mcp_servers.llm_mesh' || inMeshEnvSection;
       if (!skippingSection) keptLines.push(line);
@@ -137,7 +239,7 @@ export function updateCodexTomlContent(existingContent, { nodeBin, serverPath, e
     }
 
     if (inMeshEnvSection) {
-      const kv = trimmed.match(/^([A-Za-z0-9_-]+)\s*=\s*(.+?)\s*(?:#.*)?$/);
+      const kv = trimmed.match(/^([A-Za-z0-9_-]+)\s*=\s*(.+)$/);
       if (kv) {
         preservedEnv[kv[1]] = parseTomlStringValue(kv[2]);
       }
@@ -150,11 +252,12 @@ export function updateCodexTomlContent(existingContent, { nodeBin, serverPath, e
   }
 
   const mergedEnv = { ...preservedEnv, ...envOverrides };
+  const finalArgs = clientArgs || [serverPath, '--client', 'codex'];
 
   const blockLines = [
     '[mcp_servers.llm_mesh]',
     `command = ${tomlLiteral(nodeBin)}`,
-    `args = [${tomlLiteral(serverPath)}, '--client', 'codex']`,
+    `args = [${finalArgs.map(tomlLiteral).join(', ')}]`,
     'startup_timeout_sec = 30',
     'tool_timeout_sec = 360',
   ];
@@ -176,78 +279,33 @@ export function updateCodexTomlContent(existingContent, { nodeBin, serverPath, e
   };
 }
 
-function upsertCodexTomlBlock(filePath, envOverrides, dryRun) {
-  const existing = fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8') : '';
-  const { content, mergedEnv } = updateCodexTomlContent(existing, {
-    nodeBin: NODE_BIN,
-    serverPath: SERVER_PATH,
-    envOverrides,
-  });
-
-  if (dryRun) {
-    console.log(`[dry-run] Would update Codex TOML: ${filePath}`);
-    return mergedEnv;
+function buildResolvedBinaryEnv(detected, selected) {
+  const env = {};
+  if (selected.includes('antigravity') && detected.antigravity?.resolvedPath) {
+    env.AGY_BIN = detected.antigravity.resolvedPath;
   }
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.tmp-${process.pid}`;
-  fs.writeFileSync(tmp, content, 'utf8');
-  fs.renameSync(tmp, filePath);
-  return mergedEnv;
-}
-
-function checkCliInstalled(name) {
-  const knownPaths = {
-    agy: [
-      path.join(
-        HOME,
-        'AppData',
-        'Local',
-        'Microsoft',
-        'WinGet',
-        'Packages',
-        'Google.AntigravityCLI_Microsoft.Winget.Source_8wekyb3d8bbwe',
-        'agy.exe'
-      ),
-      path.join(HOME, '.local', 'bin', 'agy.exe'),
-      path.join(HOME, '.local', 'bin', 'agy'),
-      '/opt/homebrew/bin/agy',
-      '/usr/local/bin/agy',
-    ],
-    claude: [
-      path.join(HOME, '.local', 'bin', 'claude.exe'),
-      path.join(HOME, '.claude', 'local', 'claude.exe'),
-      path.join(HOME, '.local', 'bin', 'claude'),
-      '/opt/homebrew/bin/claude',
-      '/usr/local/bin/claude',
-    ],
-    codex: [
-      path.join(HOME, 'AppData', 'Roaming', 'npm', 'node_modules', '@openai', 'codex', 'bin', 'codex.js'),
-      '/opt/homebrew/bin/codex',
-      '/usr/local/bin/codex',
-    ],
-  };
-
-  if ((knownPaths[name] || []).some((p) => fs.existsSync(p))) {
-    return { found: true, note: '' };
+  if (selected.includes('claude') && detected.claude?.resolvedPath) {
+    env.CLAUDE_BIN = detected.claude.resolvedPath;
   }
-
-  const cmd = process.platform === 'win32' ? 'where.exe' : 'which';
-  const res = spawnSync(cmd, [name], { encoding: 'utf8', windowsHide: true });
-  if (res.status === 0 && res.stdout.trim()) {
-    const first = res.stdout.split(/\r?\n/)[0].trim();
-    if (name === 'codex' && process.platform === 'win32' && /\.(cmd|ps1)$/i.test(first)) {
-      const adjJs = path.join(path.dirname(first), 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
-      if (fs.existsSync(adjJs)) return { found: true, note: `(npm prefix: ${path.dirname(first)})` };
-      return { found: false, note: `(shim at ${first} has no adjacent codex.js)` };
+  if (selected.includes('codex') && detected.codex?.resolvedPath) {
+    if (detected.codex.resolvedPath.endsWith('.js')) {
+      env.CODEX_JS = detected.codex.resolvedPath;
+    } else {
+      env.CODEX_BIN = detected.codex.resolvedPath;
     }
-    return { found: true, note: '' };
   }
-  return { found: false, note: '' };
+  return env;
 }
 
 function main() {
   const opts = parseCliArgs(process.argv.slice(2));
-  const envOverrides = opts.handoffDir ? { LLM_MESH_HANDOFF_DIR: opts.handoffDir } : {};
+
+  // 1. Detect installed CLIs FIRST
+  const detected = {
+    antigravity: resolveAgentCli('antigravity'),
+    claude: resolveAgentCli('claude'),
+    codex: resolveAgentCli('codex'),
+  };
 
   console.log('=== llm-mesh-mcp portable setup ===');
   console.log(`Node:        ${NODE_BIN}`);
@@ -257,75 +315,129 @@ function main() {
   );
   console.log(`Dry run:     ${opts.dryRun}\n`);
 
-  // 1. Antigravity (~/.gemini/config/mcp_config.json)
-  const agyPath = path.join(HOME, '.gemini', 'config', 'mcp_config.json');
-  const agyCfg = readJsonSafe(agyPath, {});
-  if (!agyCfg.mcpServers || typeof agyCfg.mcpServers !== 'object') agyCfg.mcpServers = {};
-  const prevAgyEnv =
-    agyCfg.mcpServers['llm-mesh']?.env && typeof agyCfg.mcpServers['llm-mesh'].env === 'object'
-      ? agyCfg.mcpServers['llm-mesh'].env
-      : {};
-  const mergedAgyEnv = { ...prevAgyEnv, ...envOverrides };
-  agyCfg.mcpServers['llm-mesh'] = {
-    command: NODE_BIN,
-    args: [SERVER_PATH, '--client', 'antigravity'],
-    ...(Object.keys(mergedAgyEnv).length > 0 ? { env: mergedAgyEnv } : {}),
-  };
-  writeJsonAtomic(agyPath, agyCfg, opts.dryRun);
-  console.log(`OK Antigravity: ${agyPath}`);
+  console.log('Detected CLIs:');
+  for (const ag of ALL_AGENTS) {
+    const d = detected[ag];
+    console.log(`  ${d.found ? 'FOUND  ' : 'MISSING'} ${ag.padEnd(12)} ${d.resolvedPath || '(not installed)'}`);
+  }
 
-  // 2. Claude Code (~/.claude.json)
-  const claudePath = path.join(HOME, '.claude.json');
-  const claudeCfg = readJsonSafe(claudePath, {});
-  if (!claudeCfg.mcpServers || typeof claudeCfg.mcpServers !== 'object') claudeCfg.mcpServers = {};
-  const prevClaudeEnv =
-    claudeCfg.mcpServers['llm-mesh']?.env && typeof claudeCfg.mcpServers['llm-mesh'].env === 'object'
-      ? claudeCfg.mcpServers['llm-mesh'].env
-      : {};
-  const mergedClaudeEnv = { ...prevClaudeEnv, ...envOverrides };
-  const claudeArgs = [SERVER_PATH, '--client', 'claude'];
-  claudeCfg.mcpServers['llm-mesh'] = {
-    type: 'stdio',
-    command: NODE_BIN,
-    args: claudeArgs,
-    env: mergedClaudeEnv,
-  };
-  writeJsonAtomic(claudePath, claudeCfg, opts.dryRun);
-  console.log(`OK Claude Code: ${claudePath} (exposes ask_antigravity, ask_codex, ask_panel)`);
+  const { selected, unselected } = selectAgents(detected, opts);
+  console.log(`\nSelected mesh (${selected.length}/3): ${selected.join(', ') || '(none)'}`);
+  if (unselected.length > 0) {
+    console.log(`Excluded peers:      ${unselected.join(', ')}`);
+  }
 
-  // 3. Codex (~/.codex/config.toml)
-  const codexPath = path.join(HOME, '.codex', 'config.toml');
-  upsertCodexTomlBlock(codexPath, envOverrides, opts.dryRun);
-  console.log(`OK Codex:       ${codexPath}`);
-
-  // 4. Optional Claude plugin pack sync
-  const syncedPluginsDir = path.join(HOME, '.claude', 'plugins', 'synced');
-  if (!opts.skipPlugins && fs.existsSync(syncedPluginsDir) && fs.existsSync(SYNC_SCRIPT)) {
-    if (opts.dryRun) {
-      console.log(`[dry-run] Would run: node ${SYNC_SCRIPT}`);
-    } else {
-      console.log('\nSyncing portable Claude Code plugins into Antigravity & Codex...');
-      const syncRes = spawnSync(NODE_BIN, [SYNC_SCRIPT], { stdio: 'inherit' });
-      if (syncRes.status !== 0) {
-        console.error('Warning: sync-claude-plugins.mjs exited with non-zero status.');
+  if (opts.only) {
+    for (const ag of selected) {
+      if (!detected[ag]?.found) {
+        console.warn(`Warning: "${ag}" was requested via --only, but its CLI was not detected on this machine.`);
       }
     }
-  } else {
-    console.log('\nSkipped plugin sync (no ~/.claude/plugins/synced directory or --skip-plugins set).');
   }
 
-  // 5. CLI login readiness checklist
-  console.log('\nCLI check on this machine:');
-  for (const bin of ['agy', 'claude', 'codex']) {
-    const { found, note } = checkCliInstalled(bin);
-    console.log(`  ${found ? 'FOUND  ' : 'MISSING'} ${bin}${note ? ` ${note}` : ''}`);
+  if (selected.length < 2) {
+    console.error(
+      '\nError: Need at least 2 CLIs installed to form a mesh (e.g. Antigravity + Claude Code, Claude Code + Codex, or Antigravity + Codex).'
+    );
+    console.error('Install at least 2 of: `agy` (Antigravity CLI), `claude` (Claude Code), `codex` (OpenAI Codex),');
+    console.error('or override detection with `--only antigravity,claude` if your binary is in a custom path.');
+    process.exit(1);
   }
-  console.log('\nNext steps on a new PC:');
-  console.log('  1. Ensure you have logged in once to: agy login, claude, codex login');
-  console.log('  2. Restart/refresh MCP in Antigravity, Claude Code, and Codex.');
+
+  const resolvedBinEnv = buildResolvedBinaryEnv(detected, selected);
+  const handoffEnv = opts.handoffDir ? { LLM_MESH_HANDOFF_DIR: opts.handoffDir } : {};
+  console.log('');
+
+  // 2. Configure ONLY selected clients, auto-excluding unselected peers
+  if (selected.includes('antigravity')) {
+    const agyPath = path.join(HOME, '.gemini', 'config', 'mcp_config.json');
+    const agyCfg = readJsonSafe(agyPath, {});
+    if (!agyCfg.mcpServers || typeof agyCfg.mcpServers !== 'object') agyCfg.mcpServers = {};
+    const prevEnv =
+      agyCfg.mcpServers['llm-mesh']?.env && typeof agyCfg.mcpServers['llm-mesh'].env === 'object'
+        ? agyCfg.mcpServers['llm-mesh'].env
+        : {};
+    const mergedEnv = { ...resolvedBinEnv, ...prevEnv, ...handoffEnv };
+    const args = buildClientArgs(SERVER_PATH, 'antigravity', unselected);
+    agyCfg.mcpServers['llm-mesh'] = {
+      command: NODE_BIN,
+      args,
+      ...(Object.keys(mergedEnv).length > 0 ? { env: mergedEnv } : {}),
+    };
+    writeFileSafeAtomic(agyPath, `${JSON.stringify(agyCfg, null, 2)}\n`, opts.dryRun);
+    console.log(`OK Antigravity: ${agyPath}`);
+  }
+
+  if (selected.includes('claude')) {
+    const claudePath = getClaudeJsonPath();
+    const claudeCfg = readJsonSafe(claudePath, {});
+    if (!claudeCfg.mcpServers || typeof claudeCfg.mcpServers !== 'object') claudeCfg.mcpServers = {};
+    const prevEnv =
+      claudeCfg.mcpServers['llm-mesh']?.env && typeof claudeCfg.mcpServers['llm-mesh'].env === 'object'
+        ? claudeCfg.mcpServers['llm-mesh'].env
+        : {};
+    const mergedEnv = { ...resolvedBinEnv, ...prevEnv, ...handoffEnv };
+    const args = buildClientArgs(SERVER_PATH, 'claude', unselected);
+    claudeCfg.mcpServers['llm-mesh'] = {
+      type: 'stdio',
+      command: NODE_BIN,
+      args,
+      env: mergedEnv,
+    };
+    writeFileSafeAtomic(claudePath, `${JSON.stringify(claudeCfg, null, 2)}\n`, opts.dryRun);
+    console.log(`OK Claude Code: ${claudePath}`);
+  }
+
+  if (selected.includes('codex')) {
+    const codexPath = path.join(getCodexHome(), 'config.toml');
+    const existing = fs.existsSync(codexPath) ? fs.readFileSync(codexPath, 'utf8') : '';
+    const args = buildClientArgs(SERVER_PATH, 'codex', unselected);
+    const { content } = updateCodexTomlContent(existing, {
+      nodeBin: NODE_BIN,
+      serverPath: SERVER_PATH,
+      clientArgs: args,
+      envOverrides: { ...resolvedBinEnv, ...handoffEnv },
+    });
+    writeFileSafeAtomic(codexPath, content, opts.dryRun);
+    console.log(`OK Codex:       ${codexPath}`);
+  }
+
+  // 3. Opt-in Claude plugin pack sync (--sync-plugins)
+  if (opts.syncPlugins && selected.includes('claude') && fs.existsSync(SYNC_SCRIPT)) {
+    const targets = selected.filter((a) => a === 'antigravity' || a === 'codex');
+    if (targets.length > 0) {
+      if (opts.dryRun) {
+        console.log(`\n[dry-run] Would run: node ${SYNC_SCRIPT} --targets ${targets.join(',')}`);
+      } else {
+        console.log(`\nSyncing portable Claude Code plugins into: ${targets.join(', ')}...`);
+        const syncRes = spawnSync(NODE_BIN, [SYNC_SCRIPT, '--targets', targets.join(',')], {
+          stdio: 'inherit',
+        });
+        if (syncRes.status !== 0) {
+          console.error('Warning: sync-claude-plugins.mjs exited with non-zero status.');
+        }
+      }
+    }
+  }
+
+  console.log('\nNext steps:');
+  const loginHints = [];
+  if (selected.includes('antigravity')) loginHints.push('agy login');
+  if (selected.includes('claude')) loginHints.push('claude');
+  if (selected.includes('codex')) loginHints.push('codex login');
+  console.log(`  1. Make sure you have signed in once to: ${loginHints.join(', ')}`);
+  console.log('  2. Restart/refresh MCP in your selected apps (quit from system tray on Windows first).');
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isMain) {
+function isExecutedDirectly() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  }
+}
+
+if (isExecutedDirectly()) {
   main();
 }

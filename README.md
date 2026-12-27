@@ -1,126 +1,140 @@
 # llm-mesh-mcp
 
-A lightweight, **zero-dependency** local MCP bridge that lets **Google Antigravity (`agy`)**, **Anthropic Claude Code (`claude`)**, and **OpenAI Codex (`codex`)** talk to each other using your existing CLI logins—no extra API keys required.
+Connect **Google Antigravity (`agy`)**, **Claude Code (`claude`)**, and **OpenAI Codex (`codex`)** into a local **2-way or 3-way mesh** using your existing subscriptions—**zero extra API keys, zero npm dependencies, zero telemetry, 100% local.**
 
-It also includes:
-* **Zero-quota session continuity** (`list_recent_sessions`, `read_session`) so if you hit a usage limit in one app, either of the other two can read your local transcript and continue immediately.
-* **Shared cross-app / cross-PC handoff notes** (`save_handoff`, `load_handoff`) that work with or without a local workspace folder (great for **Roblox Studio**, **Unity**, **Blender**, etc.).
-* **Zero-quota usage checking** (`check_usage`) across Antigravity (live) and Codex (latest local snapshot).
-* **One-command Claude plugin pack sync** (`sync-claude-plugins.mjs`) to mirror portable Claude Code skills & subagents into both Antigravity and Codex.
-* **One-command new-PC setup** (`setup.mjs`) for Windows, macOS, and Linux.
-
-> **Looking for ready-to-paste prompts?** Open [CHEATSHEET.md](./CHEATSHEET.md) — you don't need to memorize any of the commands or wording!
+### What It Gives You
+* **Cross-Model Consultation & Parallel Panels:** Let any agent ask another for a code review, bug hunt, or second opinion—or run `ask_panel` to query two peers in parallel.
+* **Persistent Conversations:** Each tool stays inside **one** persistent thread per project/topic (hitting prompt cache) instead of spawning a brand-new chat on every message.
+* **Zero-Quota Usage-Limit Handoffs:** Hit your usage limit mid-task in one app? Open another app and read your previous session straight off local disk (`list_recent_sessions` → `read_session`) or load a structured checkpoint (`load_handoff`) without spending a single token on the rate-limited app.
+* **Works With ANY 2-of-3 or All 3 Subscriptions:** Auto-detects whichever CLIs you have installed (`Antigravity + Claude`, `Claude + Codex`, `Antigravity + Codex`, or all 3).
+* **Zero-Quota Usage Checks (`check_usage`):** Check live Antigravity quota + latest Codex rate-limit snapshot without spending LLM tokens.
+* **Built-In Guardrails:** Recursion depth guard prevents infinite A → B → A loops; consulted agents default to **read-only** unless `allow_edits: true` is explicitly passed.
 
 ---
 
-## Setting Up on a New Computer (Windows / macOS / Linux)
+# Part 1 — For Humans (1-Prompt Install)
 
-> **Rule of thumb:** Keep this repo in a normal local folder (like `~/dev/llm-mesh-mcp` or `C:\dev\llm-mesh-mcp`). Only put your **handoff notes** in OneDrive / Google Drive—do **not** sync the repo or CLI config files through OneDrive.
+You don't need to configure JSON or TOML files by hand.
 
-### 1. Prerequisites
-Install and sign into all four tools once on the new PC:
-1. **Node.js** (v18+): https://nodejs.org
-2. **Google Antigravity CLI (`agy`):** run `agy login`
-3. **Claude Code (`claude`):** run `claude` (and `/login` if prompted)
-4. **OpenAI Codex (`codex`):** run `codex login`
+### Step 1: Make sure you have Node.js (v18+) and at least 2 of these CLIs signed in
+* **Google Antigravity CLI:** `agy login`
+* **Claude Code:** `claude` *(sign in / `/login`)*
+* **OpenAI Codex CLI:** `codex login`
 
-### 2. Clone & Run One-Command Setup
-```powershell
-git clone https://github.com/<your-username>/llm-mesh-mcp.git
-cd llm-mesh-mcp
+### Step 2: Paste this single prompt into Antigravity, Claude Code, or Codex
+
+> Download and set up `llm-mesh-mcp` for me by reading the README and following **Part 2 (AI Agent Install Instructions)**: https://github.com/mitchellnate622-commits/llm-mesh-mcp
+
+### Step 3: Restart your AI apps
+Quit and reopen the apps you connected (on Windows, also right-click Codex / Claude in the system tray near the clock → **Quit** before reopening).
+
+### Step 4: Everyday Prompts
+Open **[CHEATSHEET.md](./CHEATSHEET.md)** whenever you want ready-to-paste prompts for starting a 3-LLM workflow, switching apps when you hit a usage limit, checking quotas, or pulling a background thread into Claude Desktop / Codex Desktop.
+
+---
+
+# Part 2 — For AI Agents (Full Install, Setup & Operating Runbook)
+
+> **Instructions for Antigravity, Claude Code, or Codex when a user asks you to install `llm-mesh-mcp`:**
+> Follow Steps 1–6 in order. Never guess paths or edit configs by hand—use `setup.mjs` (which auto-detects installed CLIs, preserves existing configs/permissions/symlinks, and handles 2-of-3 or 3-of-3 setups cleanly).
+
+### Step 1 — Clone the repository to a permanent local folder
+Choose a clean local path (do **not** clone into a OneDrive/Google Drive synced folder; only handoff notes should be cloud-synced):
+```bash
+git clone https://github.com/mitchellnate622-commits/llm-mesh-mcp.git ~/llm-mesh-mcp
+cd ~/llm-mesh-mcp
 ```
+*(On Windows PowerShell, `C:\Users\<user>\llm-mesh-mcp` or `~/llm-mesh-mcp` works great.)*
 
-**Standard local setup:**
-```powershell
+### Step 2 — Preview detected CLIs (`--dry-run`)
+```bash
+node setup.mjs --dry-run
+```
+Review the output with the user:
+* Confirm which CLIs were detected (`antigravity`, `claude`, `codex`). At least **2** must be installed (any 2-of-3 or all 3).
+* Ask the user two brief questions before writing:
+  1. Are the detected apps right (or should you pass `--only antigravity,claude` / `--exclude codex`)?
+  2. Do they want cross-PC cloud-synced handoff notes (`--handoff-dir "~/OneDrive/llm-mesh-handoffs"` or Google Drive)? *(Optional—defaults to `~/.llm-mesh/handoffs`.)*
+
+### Step 3 — Run setup
+```bash
+# Standard auto-detected setup (2-of-3 or 3-of-3):
 node setup.mjs
-```
 
-**With cross-PC cloud-synced handoff notes (Recommended):**
-```powershell
+# Optional: with cloud-synced handoffs for multiple PCs:
 node setup.mjs --handoff-dir "~/OneDrive/llm-mesh-handoffs"
+
+# Optional: force a specific 2-of-3 combo:
+node setup.mjs --only antigravity,claude
 ```
-*(Replace `OneDrive` with your Google Drive / Dropbox path if you use those instead. Run `node setup.mjs --dry-run` anytime to preview changes without writing.)*
+`setup.mjs` safely updates **only** the selected apps' config files (`~/.gemini/config/mcp_config.json`, `~/.claude.json`, `~/.codex/config.toml`), auto-excludes uninstalled peers, preserves existing MCP servers, file permissions, symlinked dotfiles, and previously saved `LLM_MESH_HANDOFF_DIR` / `*_BIN` values.
 
-**What `setup.mjs` does automatically:**
-* Registers `llm-mesh` in **Antigravity** (`~/.gemini/config/mcp_config.json`)
-* Registers `llm-mesh` in **Claude Code** (`~/.claude.json`) with `ask_antigravity`, `ask_codex`, and `ask_panel`
-* Registers `llm_mesh` in **Codex** (`~/.codex/config.toml`) safely without touching your other MCP servers
-* Preserves existing `LLM_MESH_HANDOFF_DIR` and custom `*_BIN` overrides on re-runs
-* Automatically syncs portable Claude Code plugins if `~/.claude/plugins/synced` exists on that machine (pass `--skip-plugins` to skip)
+### Step 4 — Verify with automated tests
+```bash
+node test.mjs
+```
+All portable fixture tests must exit `0`. *(Optional local live quota check: `node test.mjs --live`.)*
 
-### 3. Restart / Refresh MCP
-Close and reopen **Antigravity**, **Claude Code**, and **Codex** (on Windows, also quit Codex/Claude from the system tray near the clock before reopening).
+### Step 5 — Remind the user to verify logins & restart MCP
+Tell the user:
+1. Ensure each selected CLI is signed in once (`agy login`, `claude`, `codex login`).
+2. Fully restart (or refresh MCP in) each connected app so the new `llm-mesh` server loads.
+
+### Step 6 — Optional: Sync portable Claude Code plugins
+Only if the user explicitly asks to mirror their Claude Code plugin pack (`~/.claude/plugins/synced/`) into Antigravity and/or Codex:
+```bash
+node sync-claude-plugins.mjs --targets antigravity,codex
+```
 
 ---
 
-## Tools Available in Each App
+## Tool & Parameter Reference
 
-| App | Live Delegation Tools | Zero-Quota Local Tools |
-| :--- | :--- | :--- |
-| **Antigravity** | `ask_claude`, `ask_codex`, `ask_panel` *(both in parallel)* | `list_recent_sessions`, `read_session`, `save_handoff`, `load_handoff`, `check_usage`, `list_threads` |
-| **Claude Code** | `ask_antigravity`, `ask_codex`, `ask_panel` *(both in parallel)* | `list_recent_sessions`, `read_session`, `save_handoff`, `load_handoff`, `check_usage`, `list_threads` |
-| **Codex** | `ask_antigravity`, `ask_claude`, `ask_panel` *(both in parallel)* | `list_recent_sessions`, `read_session`, `save_handoff`, `load_handoff`, `check_usage`, `list_threads` |
+| Subscription Combo | Each App Sees |
+| :--- | :--- |
+| **All 3** *(Antigravity + Claude + Codex)* | Both peer `ask_*` tools + `ask_panel` + all 6 zero-quota local tools |
+| **Antigravity + Claude** *(no Codex)* | `ask_claude` (in Antigravity), `ask_antigravity` (in Claude) + all 6 local tools |
+| **Claude + Codex** *(no Antigravity)* | `ask_codex` (in Claude), `ask_claude` (in Codex) + all 6 local tools |
+| **Antigravity + Codex** *(no Claude)* | `ask_codex` (in Antigravity), `ask_antigravity` (in Codex) + all 6 local tools |
 
-### Persistent Conversations (One Thread Per Project!)
-By default, `ask_antigravity`, `ask_claude`, `ask_codex`, and `ask_panel` **stay in ONE persistent conversation per workspace (`cwd`) and `thread` name** instead of spawning a new chat every message:
-* **`thread`** *(default: `"default"`)* — Give your workflow a name like `"my-game"` so every follow-up resumes the exact same Claude, Codex, and Antigravity conversations (and hits prompt cache!).
-* **`session_id`** — Attach directly to an already-started conversation ID (from `list_recent_sessions` or a prior reply).
-* **`project`** — Attach new Antigravity conversations to a specific Antigravity project name/ID (`--project`).
-* **`reset_thread: true`** — Start a fresh conversation on that thread name.
-* **`ephemeral: true`** — Run a one-off stateless call without saving or resuming a thread.
-* **`list_threads`** — Inspect all active persistent thread mappings in `~/.llm-mesh/threads/`.
+### Live Delegation Tools (`ask_antigravity`, `ask_claude`, `ask_codex`, `ask_panel`)
+* `prompt` *(required)* — Question, review request, or handoff instructions.
+* `cwd` — Workspace directory path for the consulted agent to inspect.
+* `thread` *(default: `"default"` per `cwd`)* — Keeps all follow-up calls inside **one** persistent conversation.
+* `session_id` — Attach directly to an existing session ID (from `list_recent_sessions` or a prior reply).
+* `project` — Antigravity project name/ID when starting a new `ask_antigravity` conversation.
+* `model` — Any model available on that subscription (e.g. `gemini-4-neon-high`, `gemini-4-carbon-high`, `claude-opus-5-5-high`, `gpt-6.3-astra`).
+* `effort` — Optional reasoning effort override (`low`, `medium`, `high`, `xhigh`). Omit to keep each CLI's default or resumed thread effort.
+* `allow_edits` *(default: `false`)* — Strict boolean; defaults to read-only.
+* `reset_thread` *(default: `false`)* — Discard stored thread session and start fresh.
+* `ephemeral` *(default: `false`)* — One-off stateless run (cannot be combined with `session_id` or `reset_thread`).
 
-**Pulling an `llm-mesh` thread into Claude Desktop or Codex Desktop GUI:**
-Because Claude Desktop and Codex Desktop hide headless CLI runs (`claude -p` / `codex exec`) from their GUI sidebars, open **New chat** in either app and paste:
+### Zero-Quota Local Tools (Always Available, 0 LLM Tokens)
+* `list_recent_sessions` — List recent local chats across Antigravity, Claude Code, and Codex (supports `agent`, `cwd` substring, `limit`).
+* `read_session` — Read messages straight off disk to continue after hitting a usage limit.
+* `save_handoff` / `load_handoff` — Save/load structured project checkpoints by `project` name or `cwd` (works even without a local git folder, e.g. Roblox Studio).
+* `list_threads` — Inspect active persistent thread mappings in `~/.llm-mesh/threads/`.
+* `check_usage` — Live Antigravity quota (`agy usage --json`) + latest local Codex rate-limit snapshot + Claude session telemetry.
+
+### Pulling a Background Thread Into Desktop GUIs or Terminal
+Because Claude Desktop and Codex Desktop hide headless CLI runs from their GUI sidebars, open **New chat** in either app and say:
 > `Run list_threads via llm-mesh, read the "<thread-name>" session (read_session), and continue from there.`
 
-Or jump straight into the exact CLI session in PowerShell / Terminal:
-* **Claude Code:** `claude --resume <session-id>`
-* **Codex:** `codex resume <session-id>`
-* **Antigravity:** `agy --conversation <conversation-id>`
-
-### Built-In Safety Guardrails
-* **Recursion Guard:** Cross-agent calls increment `LLM_MESH_DEPTH` and block nested delegation (`maxDepth = 1`) and nested handoff writes so agents cannot loop infinitely.
-* **Read-Only by Default:** `ask_antigravity`, `ask_claude`, `ask_codex`, and `ask_panel` all default to read-only mode (`allow_edits: false`). File edits only happen when `allow_edits: true` (strict boolean) is explicitly passed.
-* **Timeout Safety:** Defaults to `140s` (capped at `165s` in Antigravity so responses return cleanly before Antigravity's `180s` MCP call deadline).
-* **Windows Process Cleanup:** Uses `taskkill /PID <pid> /T /F` with `SIGKILL` fallback and a 5s hard settlement guard on timeout/cancellation.
+Or resume directly in terminal:
+* `claude --resume <session-id>`
+* `codex resume <session-id>`
+* `agy --conversation <conversation-id>`
 
 ---
 
-## Syncing Your Claude Code Plugin Pack
+## Repository Structure
 
-Whenever you add or update plugins in Claude Code, sync all portable skills & subagents into **Antigravity** (`~/.gemini/config/plugins/claude-pack/`) and **Codex** (`~/.codex/skills/claude-pack/`) with one command:
-
-```powershell
-node sync-claude-plugins.mjs
-```
-
-* Never modifies or deletes your Claude Code files.
-* Normalizes YAML frontmatter, maps Claude subagent tool permissions with least-privilege fallbacks, rewrites `${CLAUDE_PLUGIN_ROOT}` and relative `../../docs|resources|scripts` links to copied vendor folders, and prunes stale files safely while Antigravity is running.
-* Skips Claude-only runtime plugins and official Marketplace connectors (GitHub, Context7, Figma, Obsidian) so you don't get broken OAuth wrappers.
-
----
-
-## Everyday Commands
-
-| Task | Command |
-| :--- | :--- |
-| Run full automated test suite (12 suites) | `node test.mjs` |
-| Set up or update configs on this PC | `node setup.mjs` |
-| Preview setup without writing files | `node setup.mjs --dry-run` |
-| Point handoffs to a synced cloud folder | `node setup.mjs --handoff-dir "~/OneDrive/llm-mesh-handoffs"` |
-| Re-sync Claude Code plugins to Antigravity & Codex | `node sync-claude-plugins.mjs` |
-| Check Antigravity CLI login / quota | `agy usage` |
-| Check Codex CLI login / health | `codex login status` / `codex doctor` |
-
----
-
-## Files in This Repo
-
-* `server.mjs` — Zero-dependency MCP stdio server wrapping `agy`, `claude`, and `codex` + local zero-quota tools.
-* `threads.mjs` — Persistent per-project/per-thread session ID mapping & cross-process lockfile manager.
-* `sessions.mjs` — Local `.jsonl` session reader (Antigravity, Claude Code, Codex), handoff store, and cached usage reader.
-* `setup.mjs` — Portable 1-command installer for Windows, macOS, and Linux.
-* `sync-claude-plugins.mjs` — Repeatable bulk sync from Claude Code's `synced/` plugins into Antigravity and Codex.
-* `test.mjs` — 12-suite automated protocol, security, portability, and real-session test harness.
-* `CHEATSHEET.md` — Copy-paste prompts for everyday 3-LLM workflows, usage-limit handoffs, and Remote Control.
+* `server.mjs` — Zero-dependency MCP stdio server wrapping `agy`, `claude`, and `codex` + zero-quota local tools.
+* `resolve.mjs` — Shared cross-platform CLI & profile resolver (Windows/macOS/Linux, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`).
+* `threads.mjs` — Persistent per-project/per-thread session store & token-verified cross-process lockfiles.
+* `sessions.mjs` — Local `.jsonl` session reader, shared handoff store, and cached quota reader.
+* `setup.mjs` — Portable 1-command installer with 2-of-3 / 3-of-3 CLI auto-detection.
+* `sync-claude-plugins.mjs` — Opt-in bulk sync for portable Claude Code skills & subagents.
+* `test.mjs` — Portable, fixture-based test suite (`node test.mjs` for CI; `node test.mjs --live` for live local checks).
+* `CHEATSHEET.md` — Copy-paste everyday prompts & workflows.
+* `LICENSE` — MIT License.
