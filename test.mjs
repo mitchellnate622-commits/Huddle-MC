@@ -19,6 +19,7 @@ import {
   listThreads,
   loadThreadSession,
   saveThreadSession,
+  slugifyThreadName,
   stripSessionPrefix,
   withThreadLock,
 } from './threads.mjs';
@@ -101,8 +102,10 @@ async function runTests() {
       'check_usage',
       'list_threads',
     ]);
+    const panelTool = list.result.tools.find((t) => t.name === 'ask_panel');
+    assert.ok(panelTool?.inputSchema?.properties?.effort, 'ask_panel must expose effort parameter');
     await client.close();
-    console.log('PASS: Antigravity exposes delegation + session/handoff tools');
+    console.log('PASS: Antigravity exposes delegation (with ask_panel effort) + session/handoff tools');
   }
 
   // 2. Claude Code (with codex-plugin-cc kept) sees Antigravity + 4 local tools
@@ -342,6 +345,9 @@ async function runTests() {
       '',
       '  [other_indented_section]',
       'keep_me = true',
+      '',
+      '[[skills.config]]',
+      'enabled = true',
     ].join('\n');
 
     const { content, mergedEnv } = updateCodexTomlContent(sampleToml, {
@@ -352,8 +358,9 @@ async function runTests() {
     assert.equal(mergedEnv.LLM_MESH_HANDOFF_DIR, 'C:\\OneDrive\\handoffs');
     assert.equal(mergedEnv.AGY_BIN, 'C:\\custom\\agy.exe');
     assert.ok(content.includes('keep_me = true'), 'Indented following TOML section must be preserved');
+    assert.ok(content.includes('[[skills.config]]'), 'Array-of-tables [[...]] section must be preserved');
     assert.equal((content.match(/mcp_servers\.(?:"llm_mesh"|llm_mesh)\]/g) || []).length, 1, 'No duplicate llm_mesh header');
-    console.log('PASS: setup.mjs expands ~, rejects missing flag values, and safely preserves TOML sections & env');
+    console.log('PASS: setup.mjs expands ~, rejects missing flag values, and safely preserves TOML sections, [[arrays]], & env');
   }
 
   // 13. Persistent thread store, prefix stripping, cross-process lock, and list_threads
@@ -394,10 +401,30 @@ async function runTests() {
 
       clearThreadSession(fakeCwd, 'Main Workflow', 'claude', tmpThreads);
       assert.equal(loadThreadSession(fakeCwd, 'Main Workflow', 'claude', tmpThreads), null);
-      console.log('PASS: Persistent threads store, lock, prefix stripping, reset, and list_threads work');
+
+      // Collision-free slugification for lossy / non-Latin thread names
+      assert.notEqual(slugifyThreadName('game 1'), slugifyThreadName('game_1'));
+      assert.notEqual(slugifyThreadName('日本語'), slugifyThreadName('한국어'));
+      assert.equal(slugifyThreadName('default'), 'default');
+
+      console.log('PASS: Persistent threads store, lock, prefix stripping, collision-free slugs, reset, and list_threads work');
     } finally {
       fs.rmSync(tmpThreads, { recursive: true, force: true });
     }
+  }
+
+  // 14. Reject ephemeral=true combined with session_id or reset_thread
+  {
+    const client = startClient(['--client', 'antigravity']);
+    await client.request('initialize', { protocolVersion: '2025-03-26' });
+    const bad = await client.request('tools/call', {
+      name: 'ask_codex',
+      arguments: { prompt: 'hi', ephemeral: true, session_id: 'codex:1234' },
+    });
+    assert.equal(bad.result.isError, true);
+    assert.match(bad.result.content[0].text, /Cannot combine ephemeral=true/i);
+    await client.close();
+    console.log('PASS: ephemeral=true + session_id rejected with clear error');
   }
 
   console.log('\nAll llm-mesh-mcp tests passed!');

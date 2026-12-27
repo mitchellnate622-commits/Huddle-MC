@@ -380,13 +380,13 @@ function parseStrictBool(val, name, defaultVal = false) {
 function isMissingSessionError(text) {
   const t = String(text || '').toLowerCase();
   return (
+    t.includes('no rollout found') ||
     t.includes('session not found') ||
     t.includes('no conversation found') ||
     t.includes('conversation not found') ||
     t.includes('thread not found') ||
     t.includes('could not find session') ||
-    t.includes('invalid session') ||
-    t.includes('does not exist')
+    t.includes('invalid session')
   );
 }
 
@@ -396,11 +396,17 @@ function resolveThreadState(agent, workdir, args) {
   const threadName = slugifyThreadName(args.thread);
   const explicitSessionId = args.session_id ? stripSessionPrefix(args.session_id, agent) : '';
 
+  if (ephemeral && (explicitSessionId || resetThread)) {
+    throw new Error(
+      'Cannot combine ephemeral=true with session_id or reset_thread=true. Use ephemeral=false to resume or reset a persistent session.'
+    );
+  }
+
   if (ephemeral) {
     return {
       ephemeral: true,
       threadName,
-      resumeId: explicitSessionId || null,
+      resumeId: null,
       savedRecord: null,
     };
   }
@@ -515,11 +521,23 @@ async function execAntigravityOnce({ prompt, workdir, allowEdits, model, effort,
   } else if (project && typeof project === 'string' && project.trim()) {
     args.push('--project', project.trim());
   }
-  if (model && typeof model === 'string') {
-    args.push('--model', model);
+  const cleanModel = typeof model === 'string' && model.trim() ? model.trim() : '';
+  const cleanEffort = typeof effort === 'string' && effort.trim() ? effort.trim().toLowerCase() : '';
+
+  if (cleanModel) {
+    // agy model IDs often embed their effort suffix (e.g. gemini-4-neon-high).
+    // Passing a mismatched --effort alongside an effort-suffixed model ID causes agy to error.
+    const suffixMatch = cleanModel.match(/^(.+)-(none|low|medium|high|xhigh|max)$/i);
+    if (suffixMatch) {
+      const targetModel = cleanEffort ? `${suffixMatch[1]}-${cleanEffort}` : cleanModel;
+      args.push('--model', targetModel);
+    } else {
+      args.push('--model', cleanModel);
+      if (cleanEffort) args.push('--effort', cleanEffort);
+    }
+  } else if (cleanEffort) {
+    args.push('--effort', cleanEffort);
   }
-  const effectiveEffort = typeof effort === 'string' && effort.trim() ? effort.trim() : 'medium';
-  args.push('--effort', effectiveEffort);
 
   let stdinText = '';
   if (fullPrompt.length <= 12000) {
@@ -625,11 +643,12 @@ async function execClaudeOnce({ prompt, workdir, allowEdits, model, effort, resu
     args.push('--resume', resumeId);
   }
 
-  if (model && typeof model === 'string') {
-    args.push('--model', model);
+  if (model && typeof model === 'string' && model.trim()) {
+    args.push('--model', model.trim());
   }
-  const effectiveEffort = typeof effort === 'string' && effort.trim() ? effort.trim() : 'medium';
-  args.push('--effort', effectiveEffort);
+  if (typeof effort === 'string' && effort.trim()) {
+    args.push('--effort', effort.trim());
+  }
 
   const result = await runSubprocess({
     command,
@@ -765,11 +784,12 @@ async function execCodexOnce({ prompt, workdir, allowEdits, model, effort, resum
     }
   }
 
-  if (model && typeof model === 'string') {
-    args.push('-m', model);
+  if (model && typeof model === 'string' && model.trim()) {
+    args.push('-m', model.trim());
   }
-  const effectiveEffort = typeof effort === 'string' && effort.trim() ? effort.trim() : 'medium';
-  args.push('--effort', effectiveEffort);
+  if (typeof effort === 'string' && effort.trim()) {
+    args.push('--effort', effort.trim());
+  }
 
   args.push('-');
 
@@ -971,7 +991,8 @@ const COMMON_TOOL_SCHEMA = {
     },
     effort: {
       type: 'string',
-      description: 'Optional reasoning effort override (e.g. low, medium, high).',
+      description:
+        'Optional reasoning effort override (e.g. "low", "medium", "high", "xhigh"). Omit to keep each CLI default or resumed thread reasoning level.',
     },
     timeout_seconds: {
       type: 'number',
@@ -1192,6 +1213,11 @@ function buildToolList() {
             default: false,
             description: 'Set true for a one-off stateless panel call.',
           },
+          effort: {
+            type: 'string',
+            description:
+              'Optional reasoning effort override for both peers (e.g. "low", "medium", "high", "xhigh"). Omit to keep each CLI default or resumed thread effort.',
+          },
           timeout_seconds: {
             type: 'number',
             default: 140,
@@ -1393,6 +1419,7 @@ async function handleToolCall(id, params) {
             project: args.project,
             reset_thread: args.reset_thread,
             ephemeral: args.ephemeral,
+            effort: args.effort,
             allow_edits: false,
             timeout_seconds: args.timeout_seconds,
           },

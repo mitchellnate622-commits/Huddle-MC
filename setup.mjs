@@ -106,7 +106,8 @@ function parseTomlStringValue(rawVal) {
 }
 
 function normalizeTomlHeader(trimmedLine) {
-  const m = trimmedLine.match(/^\[([^\[\]]+)\]\s*(?:#.*)?$/);
+  // Match both standard [table] and [[array.of.tables]] TOML headers
+  const m = trimmedLine.match(/^\[\[?([^\[\]]+)\]\]?\s*(?:#.*)?$/);
   if (!m) return null;
   // Normalize quoted segments like [mcp_servers."llm_mesh"] -> mcp_servers.llm_mesh
   return m[1]

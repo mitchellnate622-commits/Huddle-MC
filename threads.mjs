@@ -16,7 +16,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 const HOME = os.homedir();
-const STALE_LOCK_MS = 10 * 60 * 1000; // 10 minutes
+const CORRUPT_LOCK_STALE_MS = 30 * 60 * 1000; // 30 min fallback only if lock has no valid PID
 
 export function getThreadsRoot(override) {
   if (override) return path.resolve(override);
@@ -33,13 +33,21 @@ function normalizeCwdKey(cwd) {
 
 export function slugifyThreadName(name) {
   const raw = typeof name === 'string' && name.trim() ? name.trim() : 'default';
-  return (
-    raw
-      .toLowerCase()
-      .replace(/[^a-z0-9._-]+/g, '-')
-      .replace(/^-+|-+$/g, '')
-      .slice(0, 64) || 'default'
-  );
+  const lowered = raw.toLowerCase();
+  if (lowered === 'default') return 'default';
+
+  const base = lowered
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 56);
+
+  // If normalization was lossless (already clean ASCII slug), keep it human-readable;
+  // otherwise append a short deterministic hash so distinct names never collide.
+  if (base && base === lowered) {
+    return base;
+  }
+  const hash = crypto.createHash('sha256').update(raw).digest('hex').slice(0, 6);
+  return base ? `${base}-${hash}` : `thread-${hash}`;
 }
 
 /**
@@ -141,13 +149,24 @@ function isProcessAlive(pid) {
 function tryClearStaleLock(lockPath) {
   try {
     const stat = fs.statSync(lockPath);
-    const ageMs = Date.now() - stat.mtimeMs;
-    if (ageMs > STALE_LOCK_MS) {
+    let content = null;
+    try {
+      content = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+    } catch {
+      content = null;
+    }
+
+    // Never reclaim a lock whose owner PID is still alive
+    if (content && Number.isInteger(content.pid) && content.pid > 0) {
+      if (isProcessAlive(content.pid)) {
+        return false;
+      }
       fs.unlinkSync(lockPath);
       return true;
     }
-    const content = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-    if (content?.pid && !isProcessAlive(content.pid)) {
+
+    // Only reclaim a corrupt/PID-less lock after a generous age threshold
+    if (Date.now() - stat.mtimeMs > CORRUPT_LOCK_STALE_MS) {
       fs.unlinkSync(lockPath);
       return true;
     }
@@ -165,13 +184,18 @@ export async function withThreadLock(cwd, threadName, agent, fn, { waitMs = 1500
   const dir = threadScopeDir(cwd, rootOverride);
   fs.mkdirSync(dir, { recursive: true });
   const lockPath = threadLockPath(cwd, threadName, agent, rootOverride);
+  const lockToken = crypto.randomBytes(8).toString('hex');
   const deadline = Date.now() + waitMs;
 
   let acquired = false;
   while (Date.now() <= deadline) {
     try {
       const fd = fs.openSync(lockPath, 'wx');
-      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }), 'utf8');
+      fs.writeFileSync(
+        fd,
+        JSON.stringify({ pid: process.pid, token: lockToken, at: new Date().toISOString() }),
+        'utf8'
+      );
       fs.closeSync(fd);
       acquired = true;
       break;
@@ -191,10 +215,14 @@ export async function withThreadLock(cwd, threadName, agent, fn, { waitMs = 1500
   try {
     return await fn();
   } finally {
+    // Verify lock ownership before unlinking so we never delete another holder's lock
     try {
-      fs.unlinkSync(lockPath);
+      const current = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+      if (current?.token === lockToken) {
+        fs.unlinkSync(lockPath);
+      }
     } catch {
-      // ignore
+      // ignore if already removed
     }
   }
 }

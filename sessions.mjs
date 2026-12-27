@@ -220,10 +220,38 @@ function cleanAntigravityUserText(raw) {
     .trim();
 }
 
+function extractAntigravityCwdFromToolCalls(toolCalls) {
+  if (!Array.isArray(toolCalls)) return null;
+  for (const tc of toolCalls) {
+    const args = tc?.args;
+    if (!args || typeof args !== 'object') continue;
+    for (const key of ['cwd', 'Cwd', 'Path', 'path']) {
+      if (typeof args[key] !== 'string') continue;
+      let raw = args[key].trim();
+      if (raw.startsWith('"') && raw.endsWith('"')) {
+        try {
+          raw = JSON.parse(raw);
+        } catch {
+          raw = raw.slice(1, -1);
+        }
+      }
+      if (!raw || raw.includes('.gemini/antigravity/builtin') || raw.includes('.gemini\\antigravity\\builtin')) {
+        continue;
+      }
+      if (/^[A-Za-z]:[\\/]/.test(raw) || raw.startsWith('/')) {
+        // If it looks like a file path (has an extension), return its parent directory
+        return /\.[A-Za-z0-9]{1,8}$/.test(raw) ? path.dirname(raw) : raw;
+      }
+    }
+  }
+  return null;
+}
+
 function parseAntigravitySession(filePath, includeTools = false) {
   const lines = safeReadLines(filePath);
   const byStep = new Map();
   let seq = 0;
+  let derivedCwd = null;
 
   for (const line of lines) {
     if (!line.trim()) continue;
@@ -243,6 +271,9 @@ function parseAntigravitySession(filePath, includeTools = false) {
         byStep.set(stepKey, { role: 'user', timestamp, text, agent: 'antigravity' });
       }
     } else if (obj.type === 'PLANNER_RESPONSE') {
+      if (!derivedCwd && Array.isArray(obj.tool_calls)) {
+        derivedCwd = extractAntigravityCwdFromToolCalls(obj.tool_calls);
+      }
       const parts = [];
       if (typeof obj.content === 'string' && obj.content.trim()) {
         parts.push(obj.content.trim());
@@ -266,7 +297,7 @@ function parseAntigravitySession(filePath, includeTools = false) {
   const lastTs = messages[messages.length - 1]?.timestamp || null;
 
   return {
-    cwd: null,
+    cwd: derivedCwd,
     title: pickTitleFromMessages(messages),
     updatedAt: lastTs,
     messages,
